@@ -96,7 +96,7 @@ static const unsigned char g_font[GLYPH_LAST - GLYPH_FIRST + 1][FONT_H] =
 #define LINE_GAP 2
 #define MARGIN 8
 
-#define MAX_LINES 8
+#define MAX_LINES 16
 #define MAX_LINE_CHARS 64
 
 #define Y_BLACK 16
@@ -116,6 +116,26 @@ static int g_r_enc_idx = 0, g_r_enc_cnt = 0;
 static int g_r_ack_idx = 0, g_r_ack_cnt = 0;
 static int g_r_inter_idx = 0, g_r_inter_cnt = 0;
 static long long g_l_total_frames = 0;
+
+/* Geometry telemetry (single-writer per setter, draw-side reader). */
+static int g_src_w = 0, g_src_h = 0;
+static int g_enc_w = 0, g_enc_h = 0;
+static int g_ptr_x = -1, g_ptr_y = -1;
+
+void xrdp_overlay_set_source_size(int w, int h)
+{
+    g_src_w = w; g_src_h = h;
+}
+
+void xrdp_overlay_set_encoder_size(int w, int h)
+{
+    g_enc_w = w; g_enc_h = h;
+}
+
+void xrdp_overlay_set_pointer(int x, int y)
+{
+    g_ptr_x = x; g_ptr_y = y;
+}
 
 int
 xrdp_overlay_enabled(void)
@@ -241,6 +261,21 @@ build_lines(char lines[MAX_LINES][MAX_LINE_CHARS])
     g_snprintf(lines[n++], MAX_LINE_CHARS, "inflt   %5.2f", inflt);
     g_snprintf(lines[n++], MAX_LINE_CHARS, "out     %5.0f B", obytes);
     g_snprintf(lines[n++], MAX_LINE_CHARS, "frames  %lld", g_l_total_frames);
+    if (g_src_w > 0 && g_src_h > 0 && n < MAX_LINES)
+    {
+        g_snprintf(lines[n++], MAX_LINE_CHARS,
+                   "src     %dx%d", g_src_w, g_src_h);
+    }
+    if (g_enc_w > 0 && g_enc_h > 0 && n < MAX_LINES)
+    {
+        g_snprintf(lines[n++], MAX_LINE_CHARS,
+                   "h264    %dx%d", g_enc_w, g_enc_h);
+    }
+    if (g_ptr_x >= 0 && g_ptr_y >= 0 && n < MAX_LINES)
+    {
+        g_snprintf(lines[n++], MAX_LINE_CHARS,
+                   "ptr     %d,%d", g_ptr_x, g_ptr_y);
+    }
     return n;
 }
 

@@ -33,6 +33,7 @@
 #include "os_calls.h"
 #include "xrdp_encoder_x264.h"
 #include "xrdp_tconfig.h"
+#include "xrdp_encoder_overlay.h"
 
 #define X264_MAX_ENCODERS 16
 
@@ -171,6 +172,8 @@ xrdp_encoder_x264_encode(void *handle, int session, int left, int top,
             {
                 return 1;
             }
+            xrdp_overlay_set_encoder_size(xe->x264_params.i_width,
+                                          xe->x264_params.i_height);
             /* Allocate using the 16-aligned dimensions x264 actually
              * reads, and zero it. The c_rects copy loops below only
              * touch the active rect, so the padding rows (i_height up

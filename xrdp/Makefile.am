@@ -102,6 +102,13 @@ xrdp_LDADD = \
   $(IMLIB2_LIBS) \
   $(XRDP_EXTRA_LIBS)
 
+# Export xrdp's internal symbols to dlopen'd backend modules so they
+# can call back into the main binary (e.g. x11shadow updating the
+# encoder OSD overlay via xrdp_overlay_set_pointer/source/encoder_size).
+# Backends previously communicated only through callbacks in the mod
+# struct; this makes ad-hoc telemetry hooks viable without API churn.
+xrdp_LDFLAGS = -Wl,--export-dynamic
+
 xrdpsysconfdir=$(sysconfdir)/xrdp
 
 if MACOS

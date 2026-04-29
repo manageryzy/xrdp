@@ -38,6 +38,12 @@
 #include "xrdp_constants.h"
 #include "ms-rdpbcgr.h"
 
+/* Overlay telemetry — weak so the .so still loads if linked against an
+ * xrdp build without the overlay (e.g. when overlay is compiled out).
+ * Resolved at dlopen time against the xrdp main binary's symbols. */
+extern void xrdp_overlay_set_source_size(int w, int h) __attribute__((weak));
+extern void xrdp_overlay_set_pointer(int x, int y) __attribute__((weak));
+
 #define MOD_LOG_PREFIX "x11shadow: "
 
 /* Default Xlib error handler calls exit() — fatal for an xrdp session.    */
@@ -398,6 +404,10 @@ shm_setup(struct x11sh *v)
     LOG(LOG_LEVEL_INFO, MOD_LOG_PREFIX
         "SHM image %dx%d depth=%d bytes_per_line=%d",
         v->width, v->height, v->depth, v->img->bytes_per_line);
+    if (xrdp_overlay_set_source_size)
+    {
+        xrdp_overlay_set_source_size(v->width, v->height);
+    }
     return 0;
 }
 
@@ -1088,6 +1098,10 @@ lib_mod_event(struct x11sh *v, int msg, long p1, long p2,
             if (yd >= v->height) yd = v->height - 1;
             XTestFakeMotionEvent(v->dpy, v->screen, xd, yd, CurrentTime);
             XFlush(v->dpy);
+            if (xrdp_overlay_set_pointer)
+            {
+                xrdp_overlay_set_pointer(xd, yd);
+            }
             break;
         }
         case WM_KEYBRD_SYNC:
