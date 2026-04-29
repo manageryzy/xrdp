@@ -50,6 +50,7 @@ SUBDIRS = \
   third_party/tomlc99 \
   common \
   vnc \
+  x11shadow \
   xup \
   mc \
   $(NEUTRINORDPDIR) \
