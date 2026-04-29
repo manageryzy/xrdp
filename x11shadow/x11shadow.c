@@ -30,11 +30,13 @@
 #include <X11/extensions/XTest.h>
 #include <X11/extensions/Xrandr.h>
 #include <X11/keysym.h>
+#include <X11/XKBlib.h>
 
 #include "x11shadow.h"
 #include "log.h"
 #include "string_calls.h"
 #include "xrdp_constants.h"
+#include "ms-rdpbcgr.h"
 
 #define MOD_LOG_PREFIX "x11shadow: "
 
@@ -155,23 +157,60 @@ find_mode_by_name(XRRScreenResources *res, const char *name)
     return 0;
 }
 
-/* Resize the X11 :0 screen by adding a custom mode to the output and     */
-/* switching the CRTC to it. This works around Mutter reverting bare     */
-/* XRRSetScreenSize calls — Mutter accepts modes that are in the output's */
-/* mode list as legitimate hardware modes.                                */
+/* Look for an existing mode on `output` that exactly matches WxH. The */
+/* driver's native modes are stable across resizes and are what well- */
+/* behaved compositors expect; reusing them avoids edge-case codepaths */
+/* synthetic modes can take in clients like Mutter.                    */
+static RRMode
+find_existing_mode(XRRScreenResources *res, XRROutputInfo *oi,
+                   int w, int h)
+{
+    int i, j;
+    for (i = 0; i < oi->nmode; i++)
+    {
+        for (j = 0; j < res->nmode; j++)
+        {
+            XRRModeInfo *m = &res->modes[j];
+            if (m->id == oi->modes[i] &&
+                (int)m->width == w && (int)m->height == h)
+            {
+                return m->id;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Resize :0's CRTC + screen safely. Two correctness rules matter:     */
+/*                                                                     */
+/* 1) The whole modeset must be ATOMIC from a client's view. Without   */
+/*    XGrabServer the X server can dispatch other clients' requests   */
+/*    (Mutter's XShmGetImage among them) between our                  */
+/*    XRRSetScreenSize and XRRSetCrtcConfig, observing a transitional */
+/*    root drawable. That triggered the SIGTRAP gnome-shell crash     */
+/*    we saw — a BadDrawable on Mutter's compositor SHM read became   */
+/*    a fatal g_log → raise(SIGTRAP).                                 */
+/*                                                                     */
+/* 2) Order depends on grow vs shrink: XRandr requires the framebuffer */
+/*    >= max(enabled CRTC bottom-right). When growing, set screen size */
+/*    first then CRTC; when shrinking, do the CRTC reconfig first      */
+/*    (with the smaller mode) then shrink the screen. Doing it the     */
+/*    other way leaves a window in which the CRTC extends past the new */
+/*    screen and the X server rejects the request.                     */
 static int
 try_resize_x_screen(struct x11sh *v, int new_w, int new_h)
 {
     XRRScreenResources *res = NULL;
     XRROutputInfo *oi = NULL;
-    XRRCrtcInfo *ci = NULL;
     RROutput target_output = 0;
     RRCrtc target_crtc = 0;
     RRMode mode_id = 0;
-    XRRModeInfo mi;
-    char modename[64];
+    int growing;
     int mm_w, mm_h;
+    int cur_w, cur_h;
     int i, rc = 1;
+    Status st;
+    int grabbed = 0;
 
     if (v->dpy == NULL || !v->randr_present) return 1;
 
@@ -181,7 +220,6 @@ try_resize_x_screen(struct x11sh *v, int new_w, int new_h)
         LOG(LOG_LEVEL_WARNING, MOD_LOG_PREFIX "XRRGetScreenResources failed");
         return 1;
     }
-    /* Pick the first connected output.                                   */
     for (i = 0; i < res->noutput; i++)
     {
         oi = XRRGetOutputInfo(v->dpy, res, res->outputs[i]);
@@ -202,42 +240,74 @@ try_resize_x_screen(struct x11sh *v, int new_w, int new_h)
     LOG(LOG_LEVEL_INFO, MOD_LOG_PREFIX
         "using output '%s' crtc %lu", oi->name, (unsigned long)target_crtc);
 
-    /* Reuse existing mode if name already exists.                         */
-    g_snprintf(modename, sizeof(modename), "x11sh_%dx%d", new_w, new_h);
-    mode_id = find_mode_by_name(res, modename);
-    if (mode_id == 0)
+    /* Prefer a native mode if one matches. Only synthesize if none.  */
+    mode_id = find_existing_mode(res, oi, new_w, new_h);
+    if (mode_id != 0)
     {
-        build_cvt_rb_mode(new_w, new_h, &mi, modename, sizeof(modename));
-        mode_id = XRRCreateMode(v->dpy, v->root, &mi);
-        XSync(v->dpy, False);
+        LOG(LOG_LEVEL_INFO, MOD_LOG_PREFIX
+            "reusing native mode %dx%d (id %lu)",
+            new_w, new_h, (unsigned long)mode_id);
+    }
+    else
+    {
+        XRRModeInfo mi;
+        char modename[64];
+        g_snprintf(modename, sizeof(modename), "x11sh_%dx%d", new_w, new_h);
+        mode_id = find_mode_by_name(res, modename);
         if (mode_id == 0)
         {
-            LOG(LOG_LEVEL_WARNING, MOD_LOG_PREFIX
-                "XRRCreateMode(%dx%d) failed", new_w, new_h);
-            goto cleanup;
+            build_cvt_rb_mode(new_w, new_h, &mi, modename, sizeof(modename));
+            mode_id = XRRCreateMode(v->dpy, v->root, &mi);
+            if (mode_id == 0)
+            {
+                LOG(LOG_LEVEL_WARNING, MOD_LOG_PREFIX
+                    "XRRCreateMode(%dx%d) failed", new_w, new_h);
+                goto cleanup;
+            }
+            LOG(LOG_LEVEL_INFO, MOD_LOG_PREFIX
+                "synthesized mode %s id=%lu",
+                modename, (unsigned long)mode_id);
         }
-        LOG(LOG_LEVEL_INFO, MOD_LOG_PREFIX
-            "created mode %s id=%lu", modename, (unsigned long)mode_id);
         XRRAddOutputMode(v->dpy, target_output, mode_id);
         XSync(v->dpy, False);
     }
-    /* Grow the screen to fit the new mode BEFORE switching the CRTC.     */
-    /* (XRandr requires screen >= max enabled CRTC bounds.)               */
-    mm_w = new_w * 254 / 960;             /* 96 DPI mm equivalent          */
-    mm_h = new_h * 254 / 960;
-    XRRSetScreenSize(v->dpy, v->root, new_w, new_h, mm_w, mm_h);
 
-    /* Apply the mode on the CRTC.                                        */
-    ci = XRRGetCrtcInfo(v->dpy, res, target_crtc);
-    if (ci == NULL)
+    cur_w = DisplayWidth(v->dpy,  v->screen);
+    cur_h = DisplayHeight(v->dpy, v->screen);
+    growing = (new_w > cur_w || new_h > cur_h);
+    mm_w = new_w * 254 / 960;             /* 96 DPI mm equivalent */
+    mm_h = new_h * 254 / 960;
+
+    /* Begin atomic block: from here until XUngrabServer, no other X   */
+    /* client (including Mutter) sees any intermediate state.          */
+    XGrabServer(v->dpy);
+    grabbed = 1;
+
+    if (growing)
     {
-        LOG(LOG_LEVEL_WARNING, MOD_LOG_PREFIX "XRRGetCrtcInfo failed");
-        goto cleanup;
+        XRRSetScreenSize(v->dpy, v->root, new_w, new_h, mm_w, mm_h);
+        st = XRRSetCrtcConfig(v->dpy, res, target_crtc, CurrentTime,
+                              0, 0, mode_id, RR_Rotate_0,
+                              &target_output, 1);
     }
-    Status st = XRRSetCrtcConfig(v->dpy, res, target_crtc, CurrentTime,
-                                 0, 0, mode_id, RR_Rotate_0,
-                                 &target_output, 1);
+    else
+    {
+        st = XRRSetCrtcConfig(v->dpy, res, target_crtc, CurrentTime,
+                              0, 0, mode_id, RR_Rotate_0,
+                              &target_output, 1);
+        if (st == RRSetConfigSuccess)
+        {
+            XRRSetScreenSize(v->dpy, v->root, new_w, new_h, mm_w, mm_h);
+        }
+    }
+
+    XUngrabServer(v->dpy);
+    grabbed = 0;
+    /* Force the grab/modeset to flush, then let well-behaved clients  */
+    /* (Mutter listens for RRScreenChangeNotify) reattach SHM, etc.,   */
+    /* before we issue another X request against the new geometry.    */
     XSync(v->dpy, False);
+
     if (st != RRSetConfigSuccess)
     {
         LOG(LOG_LEVEL_WARNING, MOD_LOG_PREFIX
@@ -252,12 +322,12 @@ try_resize_x_screen(struct x11sh *v, int new_w, int new_h)
         goto cleanup;
     }
     LOG(LOG_LEVEL_INFO, MOD_LOG_PREFIX
-        "switched %s to %s (%dx%d), screen now %dx%d in XImage",
-        oi->name, modename, new_w, new_h, v->width, v->height);
+        "switched %s to %dx%d (was %dx%d), screen now %dx%d in XImage",
+        oi->name, new_w, new_h, cur_w, cur_h, v->width, v->height);
     rc = 0;
 
 cleanup:
-    if (ci) XRRFreeCrtcInfo(ci);
+    if (grabbed) XUngrabServer(v->dpy);
     if (oi) XRRFreeOutputInfo(oi);
     if (res) XRRFreeScreenResources(res);
     return rc;
@@ -332,67 +402,101 @@ shm_setup(struct x11sh *v)
 }
 
 /*****************************************************************************/
-/* Try to locate an Xauthority cookie for the given user. xrdp runs as root  */
-/* so it can read mode-600 files in /home/<user>. Returns 1 if XAUTHORITY    */
-/* was set, 0 if no candidate file existed.                                  */
-static int
-try_xauth(const char *path)
+/* Probe one Xauthority candidate by actually opening the display with
+ * it. Existence-only checks aren't enough: ~/.Xauthority can exist
+ * with stale cookies from a previous X server. Only a successful
+ * XOpenDisplay proves the cookie is valid for THIS server. Returns
+ * the live Display* on success, NULL on failure. Caller owns it. */
+static Display *
+try_xauth_open(const char *path, const char *display_name)
 {
     struct stat st;
-    if (path == NULL || path[0] == '\0') return 0;
+    Display *dpy;
+    if (path == NULL || path[0] == '\0') return NULL;
     if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size == 0)
     {
-        return 0;
+        return NULL;
     }
     setenv("XAUTHORITY", path, 1);
+    dpy = XOpenDisplay(display_name);
+    if (dpy == NULL)
+    {
+        LOG(LOG_LEVEL_INFO, MOD_LOG_PREFIX
+            "xauth %s: cookie did not authenticate against %s",
+            path, display_name);
+        unsetenv("XAUTHORITY");
+        return NULL;
+    }
     LOG(LOG_LEVEL_INFO, MOD_LOG_PREFIX "using XAUTHORITY=%s", path);
-    return 1;
+    return dpy;
 }
 
-static int
-discover_xauth(const char *username)
+/* Walk likely Xauthority locations and return the first that opens
+ * the display successfully. Caller closes the returned Display. */
+static Display *
+discover_xauth_open(const char *username, const char *display_name)
 {
     struct passwd *pw;
     char path[512];
     DIR *d;
     struct dirent *de;
+    Display *dpy = NULL;
 
-    if (username == NULL || username[0] == '\0')
+    pw = (username && username[0]) ? getpwnam(username) : NULL;
+
+    /* 1: lightdm's root-owned greeter cookie first — it's valid the
+     *    instant Xorg starts, before any user logs in, so this lets
+     *    us shadow the lightdm login screen over RDP. */
     {
-        return 0;
-    }
-    pw = getpwnam(username);
-    if (pw == NULL)
-    {
-        LOG(LOG_LEVEL_WARNING, MOD_LOG_PREFIX "getpwnam(%s) failed", username);
-        return 0;
-    }
-    /* 1: classic ~/.Xauthority                                              */
-    g_snprintf(path, sizeof(path), "%s/.Xauthority", pw->pw_dir);
-    if (try_xauth(path)) return 1;
-    /* 2: gdm-managed at /run/user/<uid>/gdm/Xauthority                     */
-    g_snprintf(path, sizeof(path), "/run/user/%u/gdm/Xauthority",
-               (unsigned)pw->pw_uid);
-    if (try_xauth(path)) return 1;
-    /* 3: any cookie under /run/user/<uid>/ (Wayland/Mutter style)          */
-    g_snprintf(path, sizeof(path), "/run/user/%u", (unsigned)pw->pw_uid);
-    d = opendir(path);
-    if (d != NULL)
-    {
-        while ((de = readdir(d)) != NULL)
+        const char *lightdm_paths[] = {
+            "/var/run/lightdm/root/:0",
+            "/run/lightdm/root/:0",
+            NULL
+        };
+        int i;
+        for (i = 0; lightdm_paths[i]; i++)
         {
-            if (strstr(de->d_name, "auth") == NULL &&
-                strstr(de->d_name, "Auth") == NULL) continue;
-            g_snprintf(path, sizeof(path), "/run/user/%u/%s",
-                       (unsigned)pw->pw_uid, de->d_name);
-            if (try_xauth(path)) { closedir(d); return 1; }
+            dpy = try_xauth_open(lightdm_paths[i], display_name);
+            if (dpy) return dpy;
         }
-        closedir(d);
     }
+
+    if (pw != NULL)
+    {
+        /* 2: classic ~/.Xauthority */
+        g_snprintf(path, sizeof(path), "%s/.Xauthority", pw->pw_dir);
+        dpy = try_xauth_open(path, display_name);
+        if (dpy) return dpy;
+        /* 3: gdm-managed at /run/user/<uid>/gdm/Xauthority */
+        g_snprintf(path, sizeof(path), "/run/user/%u/gdm/Xauthority",
+                   (unsigned)pw->pw_uid);
+        dpy = try_xauth_open(path, display_name);
+        if (dpy) return dpy;
+        /* 4: any cookie under /run/user/<uid>/ */
+        g_snprintf(path, sizeof(path), "/run/user/%u",
+                   (unsigned)pw->pw_uid);
+        d = opendir(path);
+        if (d != NULL)
+        {
+            while ((de = readdir(d)) != NULL)
+            {
+                if (strstr(de->d_name, "auth") == NULL &&
+                    strstr(de->d_name, "Auth") == NULL) continue;
+                g_snprintf(path, sizeof(path), "/run/user/%u/%s",
+                           (unsigned)pw->pw_uid, de->d_name);
+                dpy = try_xauth_open(path, display_name);
+                if (dpy) { closedir(d); return dpy; }
+            }
+            closedir(d);
+        }
+    }
+    /* 5: last resort — current env. */
+    dpy = XOpenDisplay(display_name);
+    if (dpy) return dpy;
     LOG(LOG_LEVEL_WARNING, MOD_LOG_PREFIX
-        "no Xauthority found for user %s; falling back to current env "
-        "(may need 'DISPLAY=:0 xhost +SI:localuser:root')", username);
-    return 0;
+        "no working Xauthority found for %s on %s",
+        (username ? username : "(no user)"), display_name);
+    return NULL;
 }
 
 /*****************************************************************************/
@@ -407,14 +511,15 @@ lib_mod_connect(struct x11sh *v)
     g_strncpy(v->display_name, display, sizeof(v->display_name) - 1);
     LOG(LOG_LEVEL_INFO, MOD_LOG_PREFIX "connecting to display %s", display);
 
-    discover_xauth(v->username);
     XSetErrorHandler(x11shadow_x_error_handler);
-    v->dpy = XOpenDisplay(display);
+    v->dpy = discover_xauth_open(v->username, display);
     if (v->dpy == NULL)
     {
         LOG(LOG_LEVEL_ERROR, MOD_LOG_PREFIX
-            "XOpenDisplay(%s) failed — make sure XAUTHORITY is set "
-            "and the target user is logged in at that display", display);
+            "XOpenDisplay(%s) failed — no working Xauthority cookie. "
+            "Looked for lightdm greeter cookie + user's ~/.Xauthority "
+            "+ /run/user/<uid> entries. Confirm Xorg is running on %s.",
+            display, display);
         v->server_msg(v, "x11shadow: cannot open target X display", 1);
         return 1;
     }
@@ -487,36 +592,35 @@ lib_mod_connect(struct x11sh *v)
     v->dirty_y2 = v->height;
     v->has_dirty = 1;
 
-    /* Resize policy: pick a target that matches the client aspect ratio  */
-    /* but caps each dimension at half the client surface for less        */
-    /* per-pixel load. The encoder still runs at the surface size; the    */
-    /* per-frame scaler upscales aspect-preserved. If Mutter reverts the  */
-    /* XRandr resize, the letterbox fallback in flush_dirty keeps the     */
-    /* aspect intact.                                                     */
+    /* Resize policy: by default, follow the client surface size 1:1
+     * via XRandr. The atomic XGrabServer + grow/shrink ordering in
+     * try_resize_x_screen makes this safe for well-behaved compositors
+     * (e.g. Mutter on driver 535+), and a 1:1 source/surface match
+     * removes the per-frame BGRA→NV12 scaler cost. If the resize fails
+     * for any reason, the letterbox/pillarbox path in flush_dirty
+     * handles the mismatch cleanly. Set XRDP_X11SHADOW_NO_RESIZE=1
+     * to disable for environments where modesetting :0 is undesired
+     * (e.g. swrast Mutter on the old NVIDIA 525 / kernel 6.8 combo,
+     * which corrupted the framebuffer on resize). */
     if (v->surf_width > 0 && v->surf_height > 0)
     {
-        int target_w, target_h;
-        const char *force_native = getenv("XRDP_X11SHADOW_NATIVE");
-        if (force_native && force_native[0] == '1')
+        const char *no_resize = getenv("XRDP_X11SHADOW_NO_RESIZE");
+        int disabled = (no_resize && no_resize[0] == '1');
+        int needs_resize =
+            (v->width != v->surf_width || v->height != v->surf_height);
+        if (!disabled && needs_resize)
         {
-            target_w = v->surf_width;
-            target_h = v->surf_height;
+            LOG(LOG_LEVEL_INFO, MOD_LOG_PREFIX
+                "resizing :0 from %dx%d to client %dx%d (auto)",
+                v->width, v->height, v->surf_width, v->surf_height);
+            try_resize_x_screen(v, v->surf_width, v->surf_height);
         }
-        else
+        else if (disabled)
         {
-            target_w = v->surf_width  / 2;
-            target_h = v->surf_height / 2;
-            target_w &= ~15;   /* macroblock-friendly */
-            target_h &= ~15;
-            if (target_w < 640)  target_w = 640;
-            if (target_h < 360)  target_h = 360;
-        }
-        LOG(LOG_LEVEL_INFO, MOD_LOG_PREFIX
-            "target source size %dx%d (client %dx%d, aspect-preserved)",
-            target_w, target_h, v->surf_width, v->surf_height);
-        if (v->width != target_w || v->height != target_h)
-        {
-            try_resize_x_screen(v, target_w, target_h);
+            LOG(LOG_LEVEL_INFO, MOD_LOG_PREFIX
+                "auto-resize disabled (XRDP_X11SHADOW_NO_RESIZE=1); "
+                "leaving :0 at %dx%d; client %dx%d via letterbox scale",
+                v->width, v->height, v->surf_width, v->surf_height);
         }
     }
 
@@ -543,16 +647,25 @@ lib_mod_server_monitor_resize(struct x11sh *v, int width, int height,
         "client requested resize to %dx%d", width, height);
     v->surf_width  = width;
     v->surf_height = height;
-    if (try_resize_x_screen(v, width, height) == 0)
     {
-        LOG(LOG_LEVEL_INFO, MOD_LOG_PREFIX
-            ":0 followed client resize to %dx%d (1:1 mode)", width, height);
-    }
-    else
-    {
-        LOG(LOG_LEVEL_INFO, MOD_LOG_PREFIX
-            "could not resize :0; will scale %dx%d -> %dx%d",
-            v->width, v->height, width, height);
+        const char *no_resize = getenv("XRDP_X11SHADOW_NO_RESIZE");
+        if (no_resize && no_resize[0] == '1')
+        {
+            LOG(LOG_LEVEL_INFO, MOD_LOG_PREFIX
+                "auto-resize disabled; serving %dx%d via letterbox scale "
+                "from %dx%d :0", width, height, v->width, v->height);
+        }
+        else if (try_resize_x_screen(v, width, height) == 0)
+        {
+            LOG(LOG_LEVEL_INFO, MOD_LOG_PREFIX
+                ":0 followed client resize to %dx%d (1:1)", width, height);
+        }
+        else
+        {
+            LOG(LOG_LEVEL_INFO, MOD_LOG_PREFIX
+                "could not resize :0 to %dx%d; falling back to letterbox "
+                "scale from %dx%d", width, height, v->width, v->height);
+        }
     }
     /* force full re-paint of the new surface                              */
     v->needs_initial_paint = 1;
@@ -636,6 +749,47 @@ bgra_to_nv12_scaled(const unsigned char *src, int src_stride,
     }
 }
 
+/* Compute the aspect-preserving fit box for a source `src_w x src_h`
+ * inside a surface `surf_w x surf_h`. Outputs the fitted size
+ * (`*fit_w x *fit_h`) and the centered offset (`*off_x, *off_y`).
+ * The math here MUST match what flush_dirty uses to lay out the NV12
+ * frame, otherwise input coordinates won't line up with what the
+ * client sees on the surface. */
+static void
+compute_fit(int src_w, int src_h, int surf_w, int surf_h,
+            int *fit_w, int *fit_h, int *off_x, int *off_y)
+{
+    int fw, fh, ox, oy;
+    if (src_w <= 0 || src_h <= 0 || surf_w <= 0 || surf_h <= 0)
+    {
+        if (fit_w) *fit_w = surf_w;
+        if (fit_h) *fit_h = surf_h;
+        if (off_x) *off_x = 0;
+        if (off_y) *off_y = 0;
+        return;
+    }
+    if ((long)src_w * surf_h > (long)src_h * surf_w)
+    {
+        fw = surf_w;
+        fh = (int)((long)src_h * surf_w / src_w);
+    }
+    else
+    {
+        fh = surf_h;
+        fw = (int)((long)src_w * surf_h / src_h);
+    }
+    fw &= ~1;
+    fh &= ~1;
+    if (fw < 2) fw = 2;
+    if (fh < 2) fh = 2;
+    ox = ((surf_w - fw) / 2) & ~1;
+    oy = ((surf_h - fh) / 2) & ~1;
+    if (fit_w) *fit_w = fw;
+    if (fit_h) *fit_h = fh;
+    if (off_x) *off_x = ox;
+    if (off_y) *off_y = oy;
+}
+
 /*****************************************************************************/
 static int
 flush_dirty(struct x11sh *v)
@@ -700,22 +854,8 @@ flush_dirty(struct x11sh *v)
         }
         /* Aspect-preserving fit: letterbox or pillarbox to keep ratio.  */
         int fit_w, fit_h, off_x, off_y;
-        if ((long)v->width * sh > (long)v->height * sw)
-        {
-            fit_w = sw;
-            fit_h = (int)((long)v->height * sw / v->width);
-        }
-        else
-        {
-            fit_h = sh;
-            fit_w = (int)((long)v->width * sh / v->height);
-        }
-        fit_w &= ~1;
-        fit_h &= ~1;
-        if (fit_w < 2) fit_w = 2;
-        if (fit_h < 2) fit_h = 2;
-        off_x = ((sw - fit_w) / 2) & ~1;
-        off_y = ((sh - fit_h) / 2) & ~1;
+        compute_fit(v->width, v->height, sw, sh,
+                    &fit_w, &fit_h, &off_x, &off_y);
         /* Black-fill (Y=16, UV=128 = neutral chroma)                    */
         memset(v->nv12_buf, 16, yy_size);
         memset(v->nv12_buf + yy_size, 128, yy_size / 2);
@@ -777,20 +917,28 @@ flush_dirty(struct x11sh *v)
         cmd[p++] = 0x20;                            /* pixel_format XRGB   */
         cmd[p++] = 0; cmd[p++] = 0;
         cmd[p++] = 0; cmd[p++] = 0;                 /* flags (mon=0)       */
+        /* regionRects describe DESTINATION sub-rects on the surface (in
+         * surface coords). The encoded NV12 frame already covers the
+         * whole surface (we memset the border to black above and paint
+         * :0 into the aspect-fitted box), so the right rect is the full
+         * surface — never the :0 dirty rect. Sending source-space coords
+         * would either overflow when source > surface, or leave stale
+         * letterbox pixels because the region never gets refreshed. */
         cmd[p++] = 1; cmd[p++] = 0;                 /* num_rects_d = 1     */
-        cmd[p++] = (x >> 0) & 0xFF; cmd[p++] = (x >> 8) & 0xFF;
-        cmd[p++] = (y >> 0) & 0xFF; cmd[p++] = (y >> 8) & 0xFF;
-        cmd[p++] = (w >> 0) & 0xFF; cmd[p++] = (w >> 8) & 0xFF;
-        cmd[p++] = (h >> 0) & 0xFF; cmd[p++] = (h >> 8) & 0xFF;
+        cmd[p++] = 0; cmd[p++] = 0;                 /* dst rect.left=0     */
+        cmd[p++] = 0; cmd[p++] = 0;                 /* dst rect.top =0     */
+        cmd[p++] = (sw >> 0) & 0xFF; cmd[p++] = (sw >> 8) & 0xFF;
+        cmd[p++] = (sh >> 0) & 0xFF; cmd[p++] = (sh >> 8) & 0xFF;
         cmd[p++] = 1; cmd[p++] = 0;                 /* num_rects_c = 1     */
-        cmd[p++] = (x >> 0) & 0xFF; cmd[p++] = (x >> 8) & 0xFF;
-        cmd[p++] = (y >> 0) & 0xFF; cmd[p++] = (y >> 8) & 0xFF;
-        cmd[p++] = (w >> 0) & 0xFF; cmd[p++] = (w >> 8) & 0xFF;
-        cmd[p++] = (h >> 0) & 0xFF; cmd[p++] = (h >> 8) & 0xFF;
+        cmd[p++] = 0; cmd[p++] = 0;
+        cmd[p++] = 0; cmd[p++] = 0;
+        cmd[p++] = (sw >> 0) & 0xFF; cmd[p++] = (sw >> 8) & 0xFF;
+        cmd[p++] = (sh >> 0) & 0xFF; cmd[p++] = (sh >> 8) & 0xFF;
         cmd[p++] = 0; cmd[p++] = 0;                 /* dst.left            */
         cmd[p++] = 0; cmd[p++] = 0;                 /* dst.top             */
         cmd[p++] = (sw >> 0) & 0xFF; cmd[p++] = (sw >> 8) & 0xFF;
         cmd[p++] = (sh >> 0) & 0xFF; cmd[p++] = (sh >> 8) & 0xFF;
+        (void)x; (void)y; (void)w; (void)h;
 
         /* === ENDFRAME (cmd 0x000C), 12 bytes ===                         */
         cmd[p++] = 0x0C; cmd[p++] = 0x00;           /* cmd_id              */
@@ -817,16 +965,52 @@ flush_dirty(struct x11sh *v)
     return 0;
 }
 
+/* Map RDP "extended" scancodes (E0-prefixed in PS/2 Set 1) to Linux
+ * evdev keycodes. Non-extended Set 1 codes (0x01..0x58) already
+ * numerically match evdev keycodes by design, so they need no table —
+ * just the +8 PC X keycode offset. Extended codes are scattered. */
+static const unsigned char x11sh_ext_sc_to_evdev[128] =
+{
+    [0x1C] = 96,   /* KP_Enter        */
+    [0x1D] = 97,   /* Right Ctrl      */
+    [0x35] = 98,   /* KP_Divide       */
+    [0x37] = 99,   /* PrintScreen     */
+    [0x38] = 100,  /* Right Alt/AltGr */
+    [0x46] = 119,  /* Pause/Break (Ctrl+Break path) */
+    [0x47] = 102,  /* Home            */
+    [0x48] = 103,  /* Up              */
+    [0x49] = 104,  /* PageUp          */
+    [0x4B] = 105,  /* Left            */
+    [0x4D] = 106,  /* Right           */
+    [0x4F] = 107,  /* End             */
+    [0x50] = 108,  /* Down            */
+    [0x51] = 109,  /* PageDown        */
+    [0x52] = 110,  /* Insert          */
+    [0x53] = 111,  /* Delete          */
+    [0x5B] = 125,  /* Left Meta/Super */
+    [0x5C] = 126,  /* Right Meta      */
+    [0x5D] = 127,  /* Menu/Compose    */
+    [0x5E] = 116,  /* Power           */
+    [0x5F] = 142,  /* Sleep           */
+    [0x63] = 143,  /* Wake            */
+    /* multimedia / browser */
+    [0x10] = 165, [0x19] = 163, [0x20] = 113, [0x21] = 140,
+    [0x22] = 164, [0x24] = 166, [0x2E] = 114, [0x30] = 115,
+    [0x32] = 172,
+};
+
 /*****************************************************************************/
 static int
 lib_mod_event(struct x11sh *v, int msg, long p1, long p2,
               long p3, long p4)
 {
     int down;
+    unsigned int sc;
     unsigned int kc;
     unsigned int btn;
 
-    (void)p3;
+    (void)p1;
+    (void)p2;
     if (v->dpy == NULL || !v->xtest_present)
     {
         return 0;
@@ -836,19 +1020,68 @@ lib_mod_event(struct x11sh *v, int msg, long p1, long p2,
         case WM_KEYDOWN:
         case WM_KEYUP:
             down = (msg == WM_KEYDOWN) ? True : False;
-            /* p4 is the RDP scancode; X keycode is scancode+8 for PC kbd  */
-            kc = (unsigned int)(p4 & 0xFF) + 8;
+            /* xrdp_wm passes (chr, sym, scan_code, device_flags) as
+             * (p1, p2, p3, p4). p3 is the RDP Set-1 scancode. p4 carries
+             * KBD_FLAG_EXT (0x0100) for extended (E0-prefixed) keys —
+             * those need a lookup table; the rest map 1:1 to evdev. */
+            sc = (unsigned int)(p3 & 0x7F);
+            if (((unsigned int)p4) & KBD_FLAG_EXT)
+            {
+                kc = x11sh_ext_sc_to_evdev[sc];
+                if (kc == 0 && p2 != 0)
+                {
+                    /* Unknown extended scancode — fall back to keysym
+                     * lookup so unusual keys still produce something. */
+                    kc = XKeysymToKeycode(v->dpy, (KeySym)p2);
+                    if (kc == 0)
+                    {
+                        break;
+                    }
+                    XTestFakeKeyEvent(v->dpy, kc, down, CurrentTime);
+                    XFlush(v->dpy);
+                    break;
+                }
+                if (kc == 0)
+                {
+                    break;
+                }
+            }
+            else
+            {
+                kc = sc;
+            }
+            kc += 8; /* X keycode = evdev + 8 */
             XTestFakeKeyEvent(v->dpy, kc, down, CurrentTime);
             XFlush(v->dpy);
             break;
         case WM_MOUSEMOVE:
         {
-            /* Client sends coords in surface space; XTest needs :0 space. */
+            /* Client sends coords in SURFACE space. flush_dirty places
+             * the :0 content inside a fitted box (fit_w x fit_h) at
+             * (off_x, off_y) within the surface; surface pixels
+             * outside that box are letterbox/pillarbox black. We
+             * need the inverse transform: subtract the offset to land
+             * inside the fitted box, then scale fit -> source. With
+             * surface == source (no scaling/letterbox), this collapses
+             * to identity. */
             int sw = (v->surf_width  > 0) ? v->surf_width  : v->width;
             int sh = (v->surf_height > 0) ? v->surf_height : v->height;
+            int fit_w, fit_h, off_x, off_y;
             int xs = (int)p1, ys = (int)p2;
-            int xd = (sw > 0) ? (xs * v->width  / sw) : xs;
-            int yd = (sh > 0) ? (ys * v->height / sh) : ys;
+            int xd, yd;
+            compute_fit(v->width, v->height, sw, sh,
+                        &fit_w, &fit_h, &off_x, &off_y);
+            xs -= off_x;
+            ys -= off_y;
+            /* Clamp to the fitted box so cursor on a black border edge
+             * pins to the nearest content pixel rather than wrapping
+             * around. */
+            if (xs < 0) xs = 0;
+            if (ys < 0) ys = 0;
+            if (xs >= fit_w) xs = fit_w - 1;
+            if (ys >= fit_h) ys = fit_h - 1;
+            xd = (fit_w > 0) ? (int)((long)xs * v->width  / fit_w) : xs;
+            yd = (fit_h > 0) ? (int)((long)ys * v->height / fit_h) : ys;
             if (xd < 0) xd = 0;
             if (yd < 0) yd = 0;
             if (xd >= v->width)  xd = v->width  - 1;
@@ -857,6 +1090,15 @@ lib_mod_event(struct x11sh *v, int msg, long p1, long p2,
             XFlush(v->dpy);
             break;
         }
+        case WM_KEYBRD_SYNC:
+            /* Intentionally ignored. Syncing caps/num/scroll requires
+             * mapping TS_SYNC_* bits to the keymap's XKB indicator slots
+             * (which are not stable across keymaps), and a wrong mapping
+             * causes us to tap the wrong lock key on every focus-change
+             * sync — visible as random caps/num flips writing garbage
+             * into the focused window on :0. The local lock state is
+             * already correct for the live console session. */
+            break;
         case WM_LBUTTONDOWN:    btn = 1; down = True;  goto btn_event;
         case WM_LBUTTONUP:      btn = 1; down = False; goto btn_event;
         case WM_RBUTTONDOWN:    btn = 3; down = True;  goto btn_event;
