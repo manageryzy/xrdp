@@ -41,6 +41,14 @@ XRDP_EXTRA_LIBS += $(XRDP_OPENH264_LIBS)
 XRDP_EXTRA_SOURCES += xrdp_encoder_openh264.c xrdp_encoder_openh264.h
 endif
 
+if XRDP_NVENC
+AM_CPPFLAGS += -DXRDP_NVENC
+AM_CPPFLAGS += $(XRDP_NVENC_CFLAGS)
+# Header-only dep; libnvidia-encode is dlopen'd at runtime, so just need -ldl.
+XRDP_EXTRA_LIBS += -ldl
+XRDP_EXTRA_SOURCES += xrdp_encoder_nvenc.c xrdp_encoder_nvenc.h
+endif
+
 if XRDP_PIXMAN
 AM_CPPFLAGS += -DXRDP_PIXMAN
 AM_CPPFLAGS += $(PIXMAN_CFLAGS)
@@ -68,6 +76,8 @@ xrdp_SOURCES = \
   xrdp_cache.c \
   xrdp_encoder.c \
   xrdp_encoder.h \
+  xrdp_encoder_overlay.c \
+  xrdp_encoder_overlay.h \
   xrdp_font.c \
   xrdp_listen.c \
   xrdp_login_wnd.c \

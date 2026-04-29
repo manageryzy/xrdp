@@ -48,6 +48,13 @@
 #define X264_DEFAULT_FPS_NUM 24
 #define X264_DEFAULT_FPS_DEN 1
 
+#define NVENC_DEFAULT_PRESET  "p1"
+#define NVENC_DEFAULT_TUNE    "ull"
+#define NVENC_DEFAULT_PROFILE "main"
+#define NVENC_DEFAULT_RC      "cbr"
+#define NVENC_DEFAULT_FPS_NUM 24
+#define NVENC_DEFAULT_FPS_DEN 1
+
 const char *
 tconfig_codec_order_to_str(
     const struct xrdp_tconfig_gfx_codec_order *codec_order,
@@ -337,6 +344,184 @@ tconfig_load_gfx_x264_ct(toml_table_t *tfile, const int connection_type,
     return 0;
 }
 
+static int
+tconfig_load_gfx_nvenc_ct(toml_table_t *tfile, const int connection_type,
+                          struct xrdp_tconfig_gfx_nvenc_param *param)
+{
+    TCLOG(LOG_LEVEL_TRACE, "[NVENC]");
+
+    if (connection_type > NUM_CONNECTION_TYPES)
+    {
+        TCLOG(LOG_LEVEL_ERROR, "[NVENC] Invalid connection type is given");
+        return 1;
+    }
+
+    toml_table_t *nvenc = toml_table_in(tfile, "NVENC");
+    if (!nvenc)
+    {
+        TCLOG(LOG_LEVEL_WARNING, "[NVENC] NVENC params are not defined");
+        return 1;
+    }
+
+    toml_table_t *nvenc_ct =
+        toml_table_in(nvenc, rdpbcgr_connection_type_names[connection_type]);
+    toml_datum_t datum;
+
+    if (!nvenc_ct)
+    {
+        TCLOG(LOG_LEVEL_WARNING,
+              "NVENC params for connection type [%s] is not defined",
+              rdpbcgr_connection_type_names[connection_type]);
+        return 1;
+    }
+
+    /* preset */
+    datum = toml_string_in(nvenc_ct, "preset");
+    if (datum.ok)
+    {
+        g_strncpy(param[connection_type].preset, datum.u.s,
+                  sizeof(param[connection_type].preset) - 1);
+        free(datum.u.s);
+    }
+    else if (connection_type == 0)
+    {
+        TCLOG(LOG_LEVEL_WARNING,
+              "[NVENC.%s] preset is not set, adopting the default value \""
+              NVENC_DEFAULT_PRESET "\"",
+              rdpbcgr_connection_type_names[connection_type]);
+        g_strncpy(param[connection_type].preset, NVENC_DEFAULT_PRESET,
+                  sizeof(param[connection_type].preset) - 1);
+    }
+
+    /* tune */
+    datum = toml_string_in(nvenc_ct, "tune");
+    if (datum.ok)
+    {
+        g_strncpy(param[connection_type].tune, datum.u.s,
+                  sizeof(param[connection_type].tune) - 1);
+        free(datum.u.s);
+    }
+    else if (connection_type == 0)
+    {
+        TCLOG(LOG_LEVEL_WARNING,
+              "[NVENC.%s] tune is not set, adopting the default value \""
+              NVENC_DEFAULT_TUNE "\"",
+              rdpbcgr_connection_type_names[connection_type]);
+        g_strncpy(param[connection_type].tune, NVENC_DEFAULT_TUNE,
+                  sizeof(param[connection_type].tune) - 1);
+    }
+
+    /* profile */
+    datum = toml_string_in(nvenc_ct, "profile");
+    if (datum.ok)
+    {
+        g_strncpy(param[connection_type].profile, datum.u.s,
+                  sizeof(param[connection_type].profile) - 1);
+        free(datum.u.s);
+    }
+    else if (connection_type == 0)
+    {
+        TCLOG(LOG_LEVEL_WARNING,
+              "[NVENC.%s] profile is not set, adopting the default value \""
+              NVENC_DEFAULT_PROFILE "\"",
+              rdpbcgr_connection_type_names[connection_type]);
+        g_strncpy(param[connection_type].profile, NVENC_DEFAULT_PROFILE,
+                  sizeof(param[connection_type].profile) - 1);
+    }
+
+    /* rc */
+    datum = toml_string_in(nvenc_ct, "rc");
+    if (datum.ok)
+    {
+        g_strncpy(param[connection_type].rc, datum.u.s,
+                  sizeof(param[connection_type].rc) - 1);
+        free(datum.u.s);
+    }
+    else if (connection_type == 0)
+    {
+        TCLOG(LOG_LEVEL_WARNING,
+              "[NVENC.%s] rc is not set, adopting the default value \""
+              NVENC_DEFAULT_RC "\"",
+              rdpbcgr_connection_type_names[connection_type]);
+        g_strncpy(param[connection_type].rc, NVENC_DEFAULT_RC,
+                  sizeof(param[connection_type].rc) - 1);
+    }
+
+    /* target_bitrate */
+    datum = toml_int_in(nvenc_ct, "target_bitrate");
+    if (datum.ok)
+    {
+        param[connection_type].target_bitrate = datum.u.i;
+    }
+    else if (connection_type == 0)
+    {
+        TCLOG(LOG_LEVEL_WARNING,
+              "[NVENC.%s] target_bitrate is not set, adopting the default value [0]",
+              rdpbcgr_connection_type_names[connection_type]);
+        param[connection_type].target_bitrate = 0;
+    }
+
+    /* max_bitrate */
+    datum = toml_int_in(nvenc_ct, "max_bitrate");
+    if (datum.ok)
+    {
+        param[connection_type].max_bitrate = datum.u.i;
+    }
+    else if (connection_type == 0)
+    {
+        TCLOG(LOG_LEVEL_WARNING,
+              "[NVENC.%s] max_bitrate is not set, adopting the default value [0]",
+              rdpbcgr_connection_type_names[connection_type]);
+        param[connection_type].max_bitrate = 0;
+    }
+
+    /* gop_length */
+    datum = toml_int_in(nvenc_ct, "gop_length");
+    if (datum.ok)
+    {
+        param[connection_type].gop_length = datum.u.i;
+    }
+    else if (connection_type == 0)
+    {
+        TCLOG(LOG_LEVEL_WARNING,
+              "[NVENC.%s] gop_length is not set, adopting the default value [0]",
+              rdpbcgr_connection_type_names[connection_type]);
+        param[connection_type].gop_length = 0;
+    }
+
+    /* fps_num */
+    datum = toml_int_in(nvenc_ct, "fps_num");
+    if (datum.ok)
+    {
+        param[connection_type].fps_num = datum.u.i;
+    }
+    else if (connection_type == 0)
+    {
+        TCLOG(LOG_LEVEL_WARNING,
+              "[NVENC.%s] fps_num is not set, adopting the default value [%d]",
+              rdpbcgr_connection_type_names[connection_type],
+              NVENC_DEFAULT_FPS_NUM);
+        param[connection_type].fps_num = NVENC_DEFAULT_FPS_NUM;
+    }
+
+    /* fps_den */
+    datum = toml_int_in(nvenc_ct, "fps_den");
+    if (datum.ok)
+    {
+        param[connection_type].fps_den = datum.u.i;
+    }
+    else if (connection_type == 0)
+    {
+        TCLOG(LOG_LEVEL_WARNING,
+              "[NVENC.%s] fps_den is not set, adopting the default value [%d]",
+              rdpbcgr_connection_type_names[connection_type],
+              NVENC_DEFAULT_FPS_DEN);
+        param[connection_type].fps_den = NVENC_DEFAULT_FPS_DEN;
+    }
+
+    return 0;
+}
+
 static int tconfig_load_gfx_h264_encoder(toml_table_t *tfile, struct xrdp_tconfig_gfx *config)
 {
     TCLOG(LOG_LEVEL_TRACE, "[codec]");
@@ -361,6 +546,12 @@ static int tconfig_load_gfx_h264_encoder(toml_table_t *tfile, struct xrdp_tconfi
                 TCLOG(LOG_LEVEL_DEBUG, "[codec] h264_encoder = OpenH264");
                 valid_encoder_found = 1;
                 config->h264_encoder = XTC_H264_OPENH264;
+            }
+            if (g_strcasecmp(h264_encoder.u.s, "NVENC") == 0)
+            {
+                TCLOG(LOG_LEVEL_DEBUG, "[codec] h264_encoder = NVENC");
+                valid_encoder_found = 1;
+                config->h264_encoder = XTC_H264_NVENC;
             }
 
             free(h264_encoder.u.s);
@@ -506,6 +697,7 @@ tconfig_load_gfx(const char *filename, struct xrdp_tconfig_gfx *config)
     config->codec.codec_count = 1;
     config->codec.codecs[0] = XTC_RFX;
     memset(config->x264_param, 0, sizeof(config->x264_param));
+    memset(config->nvenc_param, 0, sizeof(config->nvenc_param));
 
     if ((fp = fopen(filename, "r")) == NULL)
     {
@@ -535,9 +727,11 @@ tconfig_load_gfx(const char *filename, struct xrdp_tconfig_gfx *config)
         /* First of all, read the default params */
         int x264_loaded;
         int oh264_loaded;
+        int nvenc_loaded;
 
         x264_loaded = tconfig_load_gfx_x264_ct(tfile, 0, config->x264_param);
         oh264_loaded = tconfig_load_gfx_openh264_ct(tfile, 0, config->openh264_param);
+        nvenc_loaded = tconfig_load_gfx_nvenc_ct(tfile, 0, config->nvenc_param);
 
         if (x264_loaded == 0)
         {
@@ -563,6 +757,16 @@ tconfig_load_gfx(const char *filename, struct xrdp_tconfig_gfx *config)
             }
         }
 
+        if (nvenc_loaded == 0)
+        {
+            for (int ct = CONNECTION_TYPE_MODEM; ct < NUM_CONNECTION_TYPES;
+                    ct++)
+            {
+                config->nvenc_param[ct] = config->nvenc_param[0];
+                tconfig_load_gfx_nvenc_ct(tfile, ct, config->nvenc_param);
+            }
+        }
+
         if (x264_loaded != 0 && config->h264_encoder == XTC_H264_X264)
         {
             /* We can't get x264 defaults. Disable H.264. */
@@ -577,6 +781,14 @@ tconfig_load_gfx(const char *filename, struct xrdp_tconfig_gfx *config)
             /* We can't get OpenH264 defaults. Disable H.264. */
             TCLOG(LOG_LEVEL_WARNING, "OpenH264 is selected as H.264 encoder but "
                   "cannot load default config for OpenH264, disabling H.264");
+            disable_codec(&config->codec, XTC_H264);
+            rv = 1;
+        }
+
+        if (nvenc_loaded != 0 && config->h264_encoder == XTC_H264_NVENC)
+        {
+            TCLOG(LOG_LEVEL_WARNING, "NVENC is selected as H.264 encoder but "
+                  "cannot load default config for NVENC, disabling H.264");
             disable_codec(&config->codec, XTC_H264);
             rv = 1;
         }

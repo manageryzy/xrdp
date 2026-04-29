@@ -20,6 +20,9 @@ The file contains following sections:
 .TP
 \fB[OpenH264]\fR \- parameters for Cisco OpenH264 encoder.
 
+.TP
+\fB[NVENC]\fR \- parameters for NVIDIA NVENC hardware H.264 encoder.
+
 .LP
 All options and values are case-sensitive, with some exception, and are
 described in detail below.
@@ -36,7 +39,8 @@ Strings in the array are case-insensitive, while others are case-sensitive.
 
 .TP
 \fBh264_encoder\fR = \fI<string>\fR
-Specify a preferred H.264 encoder, \fB"x264"\fR or \fB"OpenH264"\fR.
+Specify a preferred H.264 encoder, \fB"x264"\fR, \fB"OpenH264"\fR, or
+\fB"NVENC"\fR.
 This parameter takes effect only when more than one encoder is
 enabled at compile time. If only one H.264 encoder is enabled, the encoder
 will be used regardless the value of this parameter. Defaults to \fB"x264"\fR
@@ -111,11 +115,67 @@ Sets an upper limit of the bitrate in bps.
 \fBMaxFrameRate\fR = \fI<float>\fR
 Sets the maximum frame rate that the encoder will process per second.
 
+.SH "NVENC"
+
+\fB[NVENC]\fR section defines encoding parameters that will be passed to
+the NVIDIA NVENC hardware encoder. NVENC requires an NVIDIA GPU with
+hardware H.264 encoding support and the proprietary NVIDIA driver
+(\fBlibnvidia-encode.so.1\fR) installed on the system. The library is
+loaded at runtime; xrdp will fall back gracefully if it cannot be opened.
+The options to be specified in this section are following:
+
+.TP
+\fBpreset\fR = \fI<string>\fR
+Select an NVENC preset. \fBp1\fR is the fastest with the lowest quality;
+\fBp7\fR is the slowest with the highest quality. Available values:
+
+.B p1, p2, p3, p4, p5, p6, p7
+
+.TP
+\fBtune\fR = \fI<string>\fR
+Select a tuning info. For interactive remote desktop, \fBull\fR is the
+most appropriate. Available values:
+
+.B ull, ll, hq, lossless
+
+.TP
+\fBprofile\fR = \fI<string>\fR
+Select an H.264 profile. Available values:
+
+.B baseline, main, high
+
+.TP
+\fBrc\fR = \fI<string>\fR
+Select a rate control mode. Available values:
+
+.B cbr, vbr, constqp
+
+.TP
+\fBtarget_bitrate\fR = \fI<integer>\fR
+Sets the target average bitrate in kbps. \fB0\fR uses the NVENC default.
+
+.TP
+\fBmax_bitrate\fR = \fI<integer>\fR
+Sets an upper limit of the bitrate in kbps. \fB0\fR uses the NVENC default.
+
+.TP
+\fBgop_length\fR = \fI<integer>\fR
+Number of frames between IDR frames. \fB0\fR uses the NVENC default.
+
+.TP
+\fBfps_num\fR = \fI<integer>\fR
+Set the fps numerator.
+
+.TP
+\fBfps_den\fR = \fI<integer>\fR
+Set the fps denominator.
+
 .SH "CONNECTION TYPES"
 
-\fB[x264]\fR and \fB[OpenH264]\fR section are tables (also known as
-dictionaries) that have subtables with connection types in their keys.
-For example, \fB[x264.lan]\fR, \fB[OpenH264.wan]\fR.
+\fB[x264]\fR, \fB[OpenH264]\fR and \fB[NVENC]\fR sections are tables (also
+known as dictionaries) that have subtables with connection types in their
+keys.
+For example, \fB[x264.lan]\fR, \fB[OpenH264.wan]\fR, \fB[NVENC.lan]\fR.
 
 You can configure different parameters such as bitrate for the encoder
 per connection type. Define the default parameter set first, this will be

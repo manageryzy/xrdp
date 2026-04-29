@@ -22,7 +22,11 @@
 #include <config_ac.h>
 #endif
 
+#include <stdlib.h>
+#include <signal.h>
+
 #include "xrdp_encoder.h"
+#include "xrdp_encoder_overlay.h"
 #include "xrdp.h"
 #include "ms-rdpbcgr.h"
 #include "thread_calls.h"
@@ -42,6 +46,10 @@
 #include "xrdp_encoder_openh264.h"
 #endif
 
+#ifdef XRDP_NVENC
+#include "xrdp_encoder_nvenc.h"
+#endif
+
 #define DEFAULT_XRDP_GFX_FRAMES_IN_FLIGHT 2
 /* limits used for validate env var XRDP_GFX_FRAMES_IN_FLIGHT */
 #define MIN_XRDP_GFX_FRAMES_IN_FLIGHT 1
@@ -54,6 +62,366 @@
 
 #define XRDP_SURCMD_PREFIX_BYTES 256
 #define OUT_DATA_BYTES_DEFAULT_SIZE (16 * 1024 * 1024)
+
+/*****************************************************************************/
+/* Lightweight per-frame latency profiler.                                   */
+/* Enable at runtime with XRDP_ENCODER_PROFILE=1 (env var).                  */
+/* Logs a summary line every 5 s with min/avg/p50/p95/p99/max for each       */
+/* stage. The encoder-thread sample ring is single producer/consumer; the    */
+/* sent-time table for ack latency is written by the encoder thread and      */
+/* read by the main thread (frame ids are monotonic so no race on values).   */
+#define XRDP_PROF_RING 1024
+#define XRDP_PROF_ACK_RING 1024
+#define XRDP_PROF_FLUSH_US (5LL * 1000000LL)
+
+struct xrdp_prof_sample
+{
+    /* timing (microseconds) */
+    long long inter_arr_us;   /* enqueue gap from previous frame            */
+    long long queue_wait_us;  /* enqueue (main) -> dequeue (worker)         */
+    long long parse_us;       /* parse GFX header, prep buffers             */
+    long long encode_us;      /* H.264 encode call only                     */
+    long long wrap_us;        /* post-encode wire wrap                      */
+    long long signal_us;      /* gfx_send_done (push fifo + signal main)    */
+    long long process_us;     /* full process_enc() duration                */
+    /* sizes */
+    int src_bytes;            /* NV12 input bytes                           */
+    int out_bytes;             /* H.264 output bitstream bytes              */
+    int num_dirty_rects;
+    int in_flight_at_enq;     /* server_id - client_id at enqueue           */
+    int frame_id;             /* server frame_id, -1 if none assigned       */
+};
+
+static struct xrdp_prof_sample g_prof_ring[XRDP_PROF_RING];
+static int g_prof_count = 0;
+static int g_prof_idx = 0;
+static long long g_prof_last_flush_us = 0;
+static long long g_prof_total_frames = 0;
+static long long g_prof_prev_enq_us = 0;
+static int g_prof_enabled = -1;
+
+/* per-stage measurements stashed by helpers, consumed by proc_enc_msg.      */
+/* Encoder thread is single-threaded so file-scope statics are safe.         */
+static long long g_prof_parse_us = 0;
+static long long g_prof_encode_us = 0;
+static long long g_prof_wrap_us = 0;
+static long long g_prof_signal_us = 0;
+static int g_prof_src_bytes = 0;
+static int g_prof_out_bytes = 0;
+static int g_prof_num_rects = 0;
+static int g_prof_in_flight = 0;
+static int g_prof_frame_id_stash = -1;
+
+/* sent-timestamp table indexed by frame_id % size; written from encoder     */
+/* thread (gfx_send_done), read from main thread (xrdp_mm_egfx_frame_ack).   */
+static long long g_prof_sent_ts[XRDP_PROF_ACK_RING];
+/* ack samples (microseconds) — written from main thread, read at flush      */
+static long long g_prof_ack_ring[XRDP_PROF_RING];
+static int g_prof_ack_count = 0;
+static int g_prof_ack_idx = 0;
+
+int
+xrdp_encoder_profile_enabled(void)
+{
+    if (g_prof_enabled < 0)
+    {
+        const char *e = g_getenv("XRDP_ENCODER_PROFILE");
+        g_prof_enabled = (e != NULL && g_atoi(e) > 0) ? 1 : 0;
+    }
+    return g_prof_enabled;
+}
+
+/* Signal handlers must do the absolute minimum: set a volatile flag.       */
+/* The encoder thread reads and clears the flags between frames, applying   */
+/* the toggle in a context that can safely access shared state.             */
+static volatile sig_atomic_t g_prof_sig_toggle_log = 0;
+static volatile sig_atomic_t g_prof_sig_toggle_overlay = 0;
+
+static void
+xrdp_prof_sig_toggle_log(int sig)
+{
+    (void)sig;
+    g_prof_sig_toggle_log = 1;
+}
+
+static void
+xrdp_prof_sig_toggle_overlay(int sig)
+{
+    (void)sig;
+    g_prof_sig_toggle_overlay = 1;
+}
+
+/* Apply pending signal-driven toggles. Called from encoder thread between */
+/* frames so all state mutations happen in a safe context.                 */
+static void
+xrdp_prof_apply_pending_toggles(void)
+{
+    if (g_prof_sig_toggle_log)
+    {
+        g_prof_sig_toggle_log = 0;
+        if (g_prof_enabled < 0) g_prof_enabled = 0;
+        g_prof_enabled = !g_prof_enabled;
+        if (!g_prof_enabled)
+        {
+            g_prof_count = 0;
+            g_prof_idx = 0;
+            g_prof_ack_count = 0;
+            g_prof_ack_idx = 0;
+        }
+        LOG(LOG_LEVEL_INFO, "ENCPROF logging %s",
+            g_prof_enabled ? "enabled" : "disabled");
+    }
+    if (g_prof_sig_toggle_overlay)
+    {
+        g_prof_sig_toggle_overlay = 0;
+        xrdp_overlay_toggle();
+        LOG(LOG_LEVEL_INFO, "ENCPROF overlay %s",
+            xrdp_overlay_enabled() ? "enabled" : "disabled");
+    }
+}
+
+static void
+xrdp_prof_install_signals(void)
+{
+    static int installed = 0;
+    struct sigaction sa;
+    if (installed) return;
+    installed = 1;
+    g_memset(&sa, 0, sizeof(sa));
+    sa.sa_flags = SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_handler = xrdp_prof_sig_toggle_log;
+    sigaction(SIGUSR1, &sa, NULL);
+    sa.sa_handler = xrdp_prof_sig_toggle_overlay;
+    sigaction(SIGUSR2, &sa, NULL);
+}
+
+/* Default to SIG_IGN at process load so the listener AND every forked     */
+/* session child won't terminate if signalled before the encoder thread is */
+/* up. The real handlers are installed when the encoder is created.        */
+__attribute__((constructor))
+static void
+xrdp_prof_install_default_ignore(void)
+{
+    struct sigaction sa;
+    g_memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = SIG_IGN;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGUSR1, &sa, NULL);
+    sigaction(SIGUSR2, &sa, NULL);
+}
+
+void
+xrdp_encoder_profile_mark_sent(int frame_id)
+{
+    if (!xrdp_encoder_profile_enabled() || frame_id < 0)
+    {
+        return;
+    }
+    g_prof_sent_ts[frame_id & (XRDP_PROF_ACK_RING - 1)] =
+        xrdp_encoder_now_us();
+}
+
+void
+xrdp_encoder_profile_mark_ack(int frame_id)
+{
+    long long sent;
+    long long now;
+    long long delta;
+
+    if (frame_id < 0)
+    {
+        return;
+    }
+    sent = g_prof_sent_ts[frame_id & (XRDP_PROF_ACK_RING - 1)];
+    if (sent == 0)
+    {
+        return;
+    }
+    now = xrdp_encoder_now_us();
+    delta = now - sent;
+    /* feed overlay live ack regardless of log gate                         */
+    if (xrdp_overlay_enabled())
+    {
+        xrdp_overlay_update_stats(0, delta, 0, 0, 0);
+    }
+    if (!xrdp_encoder_profile_enabled())
+    {
+        return;
+    }
+    g_prof_ack_ring[g_prof_ack_idx] = delta;
+    g_prof_ack_idx = (g_prof_ack_idx + 1) % XRDP_PROF_RING;
+    if (g_prof_ack_count < XRDP_PROF_RING)
+    {
+        g_prof_ack_count++;
+    }
+}
+
+static int
+xrdp_prof_cmp(const void *a, const void *b)
+{
+    long long x = *(const long long *)a;
+    long long y = *(const long long *)b;
+    return (x > y) - (x < y);
+}
+
+static void
+xrdp_prof_summary(const char *label, const long long *vals, int n,
+                  char *buf, int buflen)
+{
+    long long *sorted;
+    long long sum = 0;
+    int i, p50, p95, p99;
+
+    if (n < 5)
+    {
+        g_snprintf(buf, buflen, "%s: n/a", label);
+        return;
+    }
+    sorted = (long long *)g_malloc(n * sizeof(long long), 0);
+    if (sorted == NULL)
+    {
+        g_snprintf(buf, buflen, "%s: oom", label);
+        return;
+    }
+    for (i = 0; i < n; i++)
+    {
+        sorted[i] = vals[i];
+        sum += vals[i];
+    }
+    qsort(sorted, n, sizeof(long long), xrdp_prof_cmp);
+    p50 = (n - 1) * 50 / 100;
+    p95 = (n - 1) * 95 / 100;
+    p99 = (n - 1) * 99 / 100;
+    g_snprintf(buf, buflen,
+               "%s avg=%lld p50=%lld p95=%lld p99=%lld max=%lld",
+               label, sum / n, sorted[p50], sorted[p95],
+               sorted[p99], sorted[n - 1]);
+    g_free(sorted);
+}
+
+static void
+xrdp_prof_flush(void)
+{
+    int n = g_prof_count;
+    int an = g_prof_ack_count;
+    long long *col;
+    char ia[160], qw[160], ps[160], en[160], wr[160], sg[160], pt[160];
+    char sb[160], ob[160], ack[160];
+    long sum_in_flight = 0;
+    int i;
+
+    if (n < 5)
+    {
+        return;
+    }
+    col = (long long *)g_malloc(n * sizeof(long long), 0);
+    if (col == NULL)
+    {
+        return;
+    }
+    for (i = 0; i < n; i++) col[i] = g_prof_ring[i].inter_arr_us;
+    xrdp_prof_summary("inter_us", col, n, ia, sizeof(ia));
+    for (i = 0; i < n; i++) col[i] = g_prof_ring[i].queue_wait_us;
+    xrdp_prof_summary("qwait_us", col, n, qw, sizeof(qw));
+    for (i = 0; i < n; i++) col[i] = g_prof_ring[i].parse_us;
+    xrdp_prof_summary("parse_us", col, n, ps, sizeof(ps));
+    for (i = 0; i < n; i++) col[i] = g_prof_ring[i].encode_us;
+    xrdp_prof_summary("encode_us", col, n, en, sizeof(en));
+    for (i = 0; i < n; i++) col[i] = g_prof_ring[i].wrap_us;
+    xrdp_prof_summary("wrap_us", col, n, wr, sizeof(wr));
+    for (i = 0; i < n; i++) col[i] = g_prof_ring[i].signal_us;
+    xrdp_prof_summary("signal_us", col, n, sg, sizeof(sg));
+    for (i = 0; i < n; i++) col[i] = g_prof_ring[i].process_us;
+    xrdp_prof_summary("proc_us", col, n, pt, sizeof(pt));
+    for (i = 0; i < n; i++) col[i] = g_prof_ring[i].src_bytes;
+    xrdp_prof_summary("src_B", col, n, sb, sizeof(sb));
+    for (i = 0; i < n; i++) col[i] = g_prof_ring[i].out_bytes;
+    xrdp_prof_summary("out_B", col, n, ob, sizeof(ob));
+    if (an >= 5)
+    {
+        long long *ac = (long long *)g_malloc(an * sizeof(long long), 0);
+        if (ac != NULL)
+        {
+            for (i = 0; i < an; i++) ac[i] = g_prof_ack_ring[i];
+            xrdp_prof_summary("ack_us", ac, an, ack, sizeof(ack));
+            g_free(ac);
+        }
+        else
+        {
+            g_snprintf(ack, sizeof(ack), "ack_us: oom");
+        }
+    }
+    else
+    {
+        g_snprintf(ack, sizeof(ack), "ack_us: n/a (n=%d)", an);
+    }
+    for (i = 0; i < n; i++) sum_in_flight += g_prof_ring[i].in_flight_at_enq;
+    g_free(col);
+
+    LOG(LOG_LEVEL_INFO,
+        "ENCPROF n=%d total=%lld fps=%lld in_flight_avg=%ld | %s | %s | %s | "
+        "%s | %s | %s | %s | %s | %s | %s",
+        n, g_prof_total_frames,
+        (long long)(n * 1000000LL / XRDP_PROF_FLUSH_US),
+        sum_in_flight / n,
+        ia, qw, ps, en, wr, sg, pt, sb, ob, ack);
+    g_prof_count = 0;
+    g_prof_idx = 0;
+    g_prof_ack_count = 0;
+    g_prof_ack_idx = 0;
+}
+
+static void
+xrdp_prof_record(long long enq_time_us, long long queue_wait_us,
+                 long long process_us)
+{
+    long long now;
+    long long inter;
+
+    inter = (g_prof_prev_enq_us != 0 && enq_time_us > 0)
+            ? (enq_time_us - g_prof_prev_enq_us) : 0;
+    g_prof_prev_enq_us = enq_time_us;
+    /* live overlay stats run independently of log-profile gate              */
+    if (xrdp_overlay_enabled())
+    {
+        xrdp_overlay_update_stats(g_prof_encode_us, 0, inter,
+                                  g_prof_in_flight, g_prof_out_bytes);
+    }
+    if (!xrdp_encoder_profile_enabled())
+    {
+        return;
+    }
+    g_prof_ring[g_prof_idx].inter_arr_us     = inter;
+    g_prof_ring[g_prof_idx].queue_wait_us    = queue_wait_us;
+    g_prof_ring[g_prof_idx].parse_us         = g_prof_parse_us;
+    g_prof_ring[g_prof_idx].encode_us        = g_prof_encode_us;
+    g_prof_ring[g_prof_idx].wrap_us          = g_prof_wrap_us;
+    g_prof_ring[g_prof_idx].signal_us        = g_prof_signal_us;
+    g_prof_ring[g_prof_idx].process_us       = process_us;
+    g_prof_ring[g_prof_idx].src_bytes        = g_prof_src_bytes;
+    g_prof_ring[g_prof_idx].out_bytes        = g_prof_out_bytes;
+    g_prof_ring[g_prof_idx].num_dirty_rects  = g_prof_num_rects;
+    g_prof_ring[g_prof_idx].in_flight_at_enq = g_prof_in_flight;
+    g_prof_ring[g_prof_idx].frame_id         = g_prof_frame_id_stash;
+    g_prof_idx = (g_prof_idx + 1) % XRDP_PROF_RING;
+    if (g_prof_count < XRDP_PROF_RING)
+    {
+        g_prof_count++;
+    }
+    g_prof_total_frames++;
+    now = xrdp_encoder_now_us();
+    if (g_prof_last_flush_us == 0)
+    {
+        g_prof_last_flush_us = now;
+        return;
+    }
+    if (now - g_prof_last_flush_us >= XRDP_PROF_FLUSH_US)
+    {
+        xrdp_prof_flush();
+        g_prof_last_flush_us = now;
+    }
+}
 
 #ifdef XRDP_RFXCODEC
 /*
@@ -98,7 +466,7 @@ process_enc_jpg(struct xrdp_encoder *self, XRDP_ENC_DATA *enc);
 static int
 process_enc_rfx(struct xrdp_encoder *self, XRDP_ENC_DATA *enc);
 #endif
-#if defined(XRDP_X264) || defined(XRDP_OPENH264)
+#if defined(XRDP_X264) || defined(XRDP_OPENH264) || defined(XRDP_NVENC)
 static int
 process_enc_h264(struct xrdp_encoder *self, XRDP_ENC_DATA *enc);
 #endif
@@ -175,7 +543,7 @@ xrdp_encoder_create(struct xrdp_mm *mm)
         client_info->capture_format = XRDP_a8b8g8r8;
         self->process_enc = process_enc_jpg;
     }
-#if defined(XRDP_X264) || defined(XRDP_OPENH264)
+#if defined(XRDP_X264) || defined(XRDP_OPENH264) || defined(XRDP_NVENC)
     else if (mm->egfx_flags & XRDP_EGFX_H264)
     {
         LOG(LOG_LEVEL_INFO,
@@ -312,42 +680,94 @@ xrdp_encoder_create(struct xrdp_mm *mm)
     }
     /* make sure frames_in_flight is at least 1 */
     self->frames_in_flight = MAX(self->frames_in_flight, 1);
+    /* install runtime toggles: SIGUSR1=profile log, SIGUSR2=overlay        */
+    xrdp_prof_install_signals();
 
-#if defined(XRDP_X264) && defined(XRDP_OPENH264)
-    struct xrdp_tconfig_gfx gfxconfig;
-    tconfig_load_gfx(GFX_CONF, &gfxconfig);
-
-    switch (gfxconfig.h264_encoder)
+#if defined(XRDP_X264) || defined(XRDP_OPENH264) || defined(XRDP_NVENC)
     {
-        case XTC_H264_OPENH264:
-            LOG(LOG_LEVEL_INFO, "xrdp_encoder_create: using OpenH264 for "
-                "software encoder");
-            self->xrdp_encoder_h264_create = xrdp_encoder_openh264_create;
-            self->xrdp_encoder_h264_delete = xrdp_encoder_openh264_delete;
-            self->xrdp_encoder_h264_encode = xrdp_encoder_openh264_encode;
-            break;
-        case XTC_H264_X264:
-        default:
-            /* x264 is the default H.264 software encoder */
-            LOG(LOG_LEVEL_INFO, "xrdp_encoder_create: using x264 for "
-                "software encoder");
-            self->xrdp_encoder_h264_create = xrdp_encoder_x264_create;
-            self->xrdp_encoder_h264_delete = xrdp_encoder_x264_delete;
-            self->xrdp_encoder_h264_encode = xrdp_encoder_x264_encode;
-            break;
-    }
+        struct xrdp_tconfig_gfx gfxconfig;
+        tconfig_load_gfx(GFX_CONF, &gfxconfig);
+
+        switch (gfxconfig.h264_encoder)
+        {
+#ifdef XRDP_OPENH264
+            case XTC_H264_OPENH264:
+                LOG(LOG_LEVEL_INFO,
+                    "xrdp_encoder_create: using OpenH264 for H.264 encoder");
+                self->xrdp_encoder_h264_create = xrdp_encoder_openh264_create;
+                self->xrdp_encoder_h264_delete = xrdp_encoder_openh264_delete;
+                self->xrdp_encoder_h264_encode = xrdp_encoder_openh264_encode;
+                break;
+#endif
+#ifdef XRDP_NVENC
+            case XTC_H264_NVENC:
+            {
+                /* Probe NVENC by actually creating and destroying a real
+                   encoder. If the probe fails (no driver, no license, no
+                   GPU, session limit), fall back to a software encoder so
+                   the session still works rather than spamming errors per
+                   frame. */
+                void *probe = xrdp_encoder_nvenc_create();
+                if (probe != NULL)
+                {
+                    xrdp_encoder_nvenc_delete(probe);
+                    LOG(LOG_LEVEL_INFO,
+                        "xrdp_encoder_create: using NVENC for H.264 encoder");
+                    self->xrdp_encoder_h264_create = xrdp_encoder_nvenc_create;
+                    self->xrdp_encoder_h264_delete = xrdp_encoder_nvenc_delete;
+                    self->xrdp_encoder_h264_encode = xrdp_encoder_nvenc_encode;
+                    break;
+                }
+#if defined(XRDP_X264)
+                LOG(LOG_LEVEL_WARNING,
+                    "xrdp_encoder_create: NVENC unavailable, "
+                    "falling back to x264 for H.264 encoder");
+                self->xrdp_encoder_h264_create = xrdp_encoder_x264_create;
+                self->xrdp_encoder_h264_delete = xrdp_encoder_x264_delete;
+                self->xrdp_encoder_h264_encode = xrdp_encoder_x264_encode;
 #elif defined(XRDP_OPENH264)
-    LOG(LOG_LEVEL_INFO, "xrdp_encoder_create: using OpenH264 for "
-        "software encoder");
-    self->xrdp_encoder_h264_create = xrdp_encoder_openh264_create;
-    self->xrdp_encoder_h264_delete = xrdp_encoder_openh264_delete;
-    self->xrdp_encoder_h264_encode = xrdp_encoder_openh264_encode;
-#elif defined(XRDP_X264)
-    LOG(LOG_LEVEL_INFO, "xrdp_encoder_create: using x264 for "
-        "software encoder");
-    self->xrdp_encoder_h264_create = xrdp_encoder_x264_create;
-    self->xrdp_encoder_h264_delete = xrdp_encoder_x264_delete;
-    self->xrdp_encoder_h264_encode = xrdp_encoder_x264_encode;
+                LOG(LOG_LEVEL_WARNING,
+                    "xrdp_encoder_create: NVENC unavailable, "
+                    "falling back to OpenH264 for H.264 encoder");
+                self->xrdp_encoder_h264_create = xrdp_encoder_openh264_create;
+                self->xrdp_encoder_h264_delete = xrdp_encoder_openh264_delete;
+                self->xrdp_encoder_h264_encode = xrdp_encoder_openh264_encode;
+#else
+                LOG(LOG_LEVEL_ERROR,
+                    "xrdp_encoder_create: NVENC unavailable and no software "
+                    "H.264 encoder compiled in; H.264 will not work");
+#endif
+                break;
+            }
+#endif
+#ifdef XRDP_X264
+            case XTC_H264_X264:
+#endif
+            default:
+                /* Default fallback: prefer x264, then OpenH264, then NVENC,
+                   based on what was enabled at build time. */
+#if defined(XRDP_X264)
+                LOG(LOG_LEVEL_INFO,
+                    "xrdp_encoder_create: using x264 for H.264 encoder");
+                self->xrdp_encoder_h264_create = xrdp_encoder_x264_create;
+                self->xrdp_encoder_h264_delete = xrdp_encoder_x264_delete;
+                self->xrdp_encoder_h264_encode = xrdp_encoder_x264_encode;
+#elif defined(XRDP_OPENH264)
+                LOG(LOG_LEVEL_INFO,
+                    "xrdp_encoder_create: using OpenH264 for H.264 encoder");
+                self->xrdp_encoder_h264_create = xrdp_encoder_openh264_create;
+                self->xrdp_encoder_h264_delete = xrdp_encoder_openh264_delete;
+                self->xrdp_encoder_h264_encode = xrdp_encoder_openh264_encode;
+#elif defined(XRDP_NVENC)
+                LOG(LOG_LEVEL_INFO,
+                    "xrdp_encoder_create: using NVENC for H.264 encoder");
+                self->xrdp_encoder_h264_create = xrdp_encoder_nvenc_create;
+                self->xrdp_encoder_h264_delete = xrdp_encoder_nvenc_delete;
+                self->xrdp_encoder_h264_encode = xrdp_encoder_nvenc_encode;
+#endif
+                break;
+        }
+    }
 #endif
 
     /* create thread to process messages */
@@ -395,7 +815,7 @@ xrdp_encoder_delete(struct xrdp_encoder *self)
     }
 #endif
 
-#if defined(XRDP_X264) || defined(XRDP_OPENH264)
+#if defined(XRDP_X264) || defined(XRDP_OPENH264) || defined(XRDP_NVENC)
     for (index = 0; index < 16; index++)
     {
         if (self->codec_handle_h264_gfx[index] != NULL)
@@ -669,7 +1089,7 @@ process_enc_rfx(struct xrdp_encoder *self, XRDP_ENC_DATA *enc)
 }
 #endif
 
-#if defined(XRDP_X264) || defined(XRDP_OPENH264)
+#if defined(XRDP_X264) || defined(XRDP_OPENH264) || defined(XRDP_NVENC)
 
 /*****************************************************************************/
 static int
@@ -743,6 +1163,7 @@ gfx_send_done(struct xrdp_encoder *self, XRDP_ENC_DATA *enc,
 
 {
     XRDP_ENC_DATA_DONE *enc_done;
+    long long _sd_t0 = xrdp_encoder_now_us();
 
     enc_done = g_new0(XRDP_ENC_DATA_DONE, 1);
     if (enc_done == NULL)
@@ -759,6 +1180,8 @@ gfx_send_done(struct xrdp_encoder *self, XRDP_ENC_DATA *enc,
     {
         ENC_SET_BIT(enc_done->flags, ENC_DONE_FLAGS_FRAME_ID_BIT);
         enc_done->frame_id = frame_id;
+        g_prof_frame_id_stash = frame_id;
+        xrdp_encoder_profile_mark_sent(frame_id);
     }
     /* inform main thread done */
     tc_mutex_lock(self->mutex);
@@ -766,6 +1189,7 @@ gfx_send_done(struct xrdp_encoder *self, XRDP_ENC_DATA *enc,
     tc_mutex_unlock(self->mutex);
     /* signal completion for main thread */
     g_set_wait_obj(self->xrdp_encoder_event_processed);
+    g_prof_signal_us = xrdp_encoder_now_us() - _sd_t0;
     return 0;
 }
 
@@ -775,7 +1199,7 @@ gfx_wiretosurface1(struct xrdp_encoder *self,
                    struct xrdp_egfx_bulk *bulk, struct stream *in_s,
                    XRDP_ENC_DATA *enc)
 {
-#if defined(XRDP_X264) || defined(XRDP_OPENH264)
+#if defined(XRDP_X264) || defined(XRDP_OPENH264) || defined(XRDP_NVENC)
     int index;
     int surface_id;
     int codec_id;
@@ -801,6 +1225,8 @@ gfx_wiretosurface1(struct xrdp_encoder *self,
     struct xrdp_enc_gfx_cmd *enc_gfx_cmd = &(enc->u.gfx);
     int mon_index;
     int connection_type;
+    long long _prof_func_t0 = xrdp_encoder_now_us();
+    long long _prof_parse_done = 0;
 
     connection_type = self->mm->wm->client_info->mcs_connection_type;
 
@@ -950,14 +1376,45 @@ gfx_wiretosurface1(struct xrdp_encoder *self,
                 return NULL;
             }
         }
-        error = self->xrdp_encoder_h264_encode(
-                    self->codec_handle_h264_gfx[mon_index], 0,
-                    0, 0,
-                    width, height, twidth, theight, 0,
-                    enc_gfx_cmd->data,
-                    crects, num_rects_c,
-                    s->p, &bitmap_data_length,
-                    connection_type, NULL);
+        _prof_parse_done = xrdp_encoder_now_us();
+        g_prof_parse_us = _prof_parse_done - _prof_func_t0;
+        g_prof_src_bytes = twidth * theight * 3 / 2;
+        g_prof_num_rects = num_rects_c;
+        /* draw overlay into source NV12 Y plane and force-include its rect */
+        if (xrdp_overlay_enabled())
+        {
+            int orx, ory, orw, orh;
+            xrdp_overlay_draw_nv12((unsigned char *)enc_gfx_cmd->data,
+                                   twidth, theight, &orx, &ory, &orw, &orh);
+            if (orw > 0 && orh > 0)
+            {
+                short *new_crects = g_new(short, (num_rects_c + 1) * 4);
+                if (new_crects != NULL)
+                {
+                    g_memcpy(new_crects, crects, num_rects_c * 4 * sizeof(short));
+                    new_crects[num_rects_c * 4 + 0] = (short)orx;
+                    new_crects[num_rects_c * 4 + 1] = (short)ory;
+                    new_crects[num_rects_c * 4 + 2] = (short)orw;
+                    new_crects[num_rects_c * 4 + 3] = (short)orh;
+                    g_free(crects);
+                    crects = new_crects;
+                    num_rects_c++;
+                }
+            }
+        }
+        {
+            long long _enc_t0 = xrdp_encoder_now_us();
+            error = self->xrdp_encoder_h264_encode(
+                        self->codec_handle_h264_gfx[mon_index], 0,
+                        0, 0,
+                        width, height, twidth, theight, 0,
+                        enc_gfx_cmd->data,
+                        crects, num_rects_c,
+                        s->p, &bitmap_data_length,
+                        connection_type, NULL);
+            g_prof_encode_us = xrdp_encoder_now_us() - _enc_t0;
+            g_prof_out_bytes = (error == 0) ? bitmap_data_length : 0;
+        }
         if (error == 0)
         {
             xstream_seek(s, bitmap_data_length);
@@ -971,10 +1428,14 @@ gfx_wiretosurface1(struct xrdp_encoder *self,
     }
     s_mark_end(s);
     bitmap_data_length = (int) (s->end - s->data);
-    rv = xrdp_egfx_wire_to_surface1(bulk, surface_id,
-                                    codec_id,
-                                    pixel_format, &dst_rect,
-                                    s->data, bitmap_data_length);
+    {
+        long long _wrap_t0 = xrdp_encoder_now_us();
+        rv = xrdp_egfx_wire_to_surface1(bulk, surface_id,
+                                        codec_id,
+                                        pixel_format, &dst_rect,
+                                        s->data, bitmap_data_length);
+        g_prof_wrap_us = xrdp_encoder_now_us() - _wrap_t0;
+    }
     g_free(s->data);
     g_free(crects);
     return rv;
@@ -1539,10 +2000,28 @@ proc_enc_msg(void *arg)
             tc_mutex_lock(mutex);
             enc = (XRDP_ENC_DATA *) fifo_remove_item(fifo_to_proc);
             tc_mutex_unlock(mutex);
+            /* apply any pending toggle-from-signal in safe context        */
+            xrdp_prof_apply_pending_toggles();
             while (enc != 0)
             {
+                long long _proc_t0 = xrdp_encoder_now_us();
+                long long _qwait = (enc->enq_time_us > 0)
+                                   ? (_proc_t0 - enc->enq_time_us) : 0;
+                /* reset per-frame stage stash */
+                g_prof_parse_us = 0;
+                g_prof_encode_us = 0;
+                g_prof_wrap_us = 0;
+                g_prof_signal_us = 0;
+                g_prof_src_bytes = 0;
+                g_prof_out_bytes = 0;
+                g_prof_num_rects = 0;
+                g_prof_frame_id_stash = -1;
+                g_prof_in_flight = self->frame_id_server -
+                                   self->frame_id_client;
                 /* do work */
                 self->process_enc(self, enc);
+                xrdp_prof_record(enc->enq_time_us, _qwait,
+                                 xrdp_encoder_now_us() - _proc_t0);
                 /* get next msg */
                 tc_mutex_lock(mutex);
                 enc = (XRDP_ENC_DATA *) fifo_remove_item(fifo_to_proc);

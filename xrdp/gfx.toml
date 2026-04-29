@@ -1,7 +1,7 @@
 [codec]
 order = [ "H.264", "RFX" ]
 
-# Specify a preferred H.264 encoder, "x264" or "OpenH264".
+# Specify a preferred H.264 encoder, "x264", "OpenH264", or "NVENC".
 # This parameter takes effect only when more than one encoder is
 # enabled at compile time. If only one encoder is enabled, the encoder
 # will be used regardless the value of this parameter.
@@ -83,4 +83,52 @@ MaxBitrate =    1_800_000
 EnableFrameSkip = true
 TargetBitrate =   600_000
 MaxBitrate =    1_200_000
+
+#
+# Configurations for NVENC (NVIDIA hardware H.264 encoder)
+#
+# preset:  p1..p7 (p1 = fastest/lowest quality, p7 = slowest/highest quality)
+# tune:    "ull" (ultra low latency), "ll" (low latency),
+#          "hq" (high quality), "lossless"
+# profile: "baseline", "main", "high"
+# rc:      "cbr", "vbr", "constqp"
+# target_bitrate / max_bitrate are in kbps. 0 means use NVENC default.
+# gop_length: frames between IDRs. 0 means use NVENC default.
+[NVENC.default]
+preset = "p1"
+tune = "ull"
+profile = "main"
+rc = "cbr"
+target_bitrate = 20_000
+max_bitrate    = 0
+gop_length     = 0
+fps_num = 60
+fps_den = 1
+
+[NVENC.lan]
+# inherits default
+
+[NVENC.wan]
+target_bitrate = 12_000
+max_bitrate    = 15_000
+
+[NVENC.broadband_high]
+preset = "p2"
+target_bitrate = 8_000
+max_bitrate    = 10_000
+
+[NVENC.satellite]
+preset = "p2"
+target_bitrate = 4_000
+max_bitrate    = 6_000
+
+[NVENC.broadband_low]
+preset = "p3"
+target_bitrate = 1_600
+max_bitrate    = 1_800
+
+[NVENC.modem]
+preset = "p4"
+target_bitrate = 600
+max_bitrate    = 1_200
 

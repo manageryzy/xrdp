@@ -52,6 +52,19 @@ struct xrdp_tconfig_gfx_openh264_param
     float MaxFrameRate;
 };
 
+struct xrdp_tconfig_gfx_nvenc_param
+{
+    char preset[16];     /* p1..p7 */
+    char tune[16];       /* ull, ll, hq, lossless */
+    char profile[16];    /* baseline, main, high */
+    char rc[16];         /* cbr, vbr, constqp */
+    int target_bitrate;  /* kbps; 0 = NVENC default */
+    int max_bitrate;     /* kbps; 0 = NVENC default */
+    int gop_length;      /* frames between IDRs; 0 = NVENC default */
+    int fps_num;
+    int fps_den;
+};
+
 enum xrdp_tconfig_codecs
 {
     XTC_H264,
@@ -61,7 +74,8 @@ enum xrdp_tconfig_codecs
 enum xrdp_tconfig_h264_encoders
 {
     XTC_H264_X264,
-    XTC_H264_OPENH264
+    XTC_H264_OPENH264,
+    XTC_H264_NVENC
 };
 
 struct xrdp_tconfig_gfx_codec_order
@@ -78,6 +92,8 @@ struct xrdp_tconfig_gfx
     struct xrdp_tconfig_gfx_x264_param x264_param[NUM_CONNECTION_TYPES];
     struct xrdp_tconfig_gfx_openh264_param
         openh264_param[NUM_CONNECTION_TYPES];
+    struct xrdp_tconfig_gfx_nvenc_param
+        nvenc_param[NUM_CONNECTION_TYPES];
 };
 
 static const char *const rdpbcgr_connection_type_names[] =

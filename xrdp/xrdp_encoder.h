@@ -2,6 +2,8 @@
 #ifndef _XRDP_ENCODER_H
 #define _XRDP_ENCODER_H
 
+#include <time.h>
+
 #include "arch.h"
 #include "fifo.h"
 #include "xrdp_client_info.h"
@@ -122,6 +124,7 @@ struct xrdp_enc_data
     void *shmem_ptr;
     int shmem_bytes;
     int pad1;
+    long long enq_time_us; /* CLOCK_MONOTONIC us at enqueue, 0 if unset */
     union _u
     {
         struct xrdp_enc_surface_command sc;
@@ -131,11 +134,25 @@ struct xrdp_enc_data
 
 typedef struct xrdp_enc_data_done XRDP_ENC_DATA_DONE;
 
+/* CLOCK_MONOTONIC microseconds; safe to call from any xrdp thread */
+static inline long long
+xrdp_encoder_now_us(void)
+{
+    struct timespec _ts;
+    clock_gettime(CLOCK_MONOTONIC, &_ts);
+    return (long long)_ts.tv_sec * 1000000LL + _ts.tv_nsec / 1000;
+}
+
 struct xrdp_encoder *
 xrdp_encoder_create(struct xrdp_mm *mm);
 void
 xrdp_encoder_delete(struct xrdp_encoder *self);
 THREAD_RV THREAD_CC
 proc_enc_msg(void *arg);
+
+/* lightweight latency profiler (XRDP_ENCODER_PROFILE=1).                    */
+int  xrdp_encoder_profile_enabled(void);
+void xrdp_encoder_profile_mark_sent(int frame_id);
+void xrdp_encoder_profile_mark_ack(int frame_id);
 
 #endif

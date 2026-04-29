@@ -1501,6 +1501,7 @@ xrdp_mm_egfx_frame_ack(void *user, uint32_t queue_depth, int frame_id,
         /* frame acks can come out of order so ignore older one */
         encoder->frame_id_client = MAX(frame_id, encoder->frame_id_client);
     }
+    xrdp_encoder_profile_mark_ack(frame_id);
     xrdp_mm_update_module_frame_ack(self);
     return 0;
 }
@@ -4146,6 +4147,7 @@ server_paint_rects_ex(struct xrdp_mod *mod,
         }
 
         /* insert into fifo for encoder thread to process */
+        enc_data->enq_time_us = xrdp_encoder_now_us();
         tc_mutex_lock(mm->encoder->mutex);
         fifo_add_item(mm->encoder->fifo_to_proc, (void *) enc_data);
         tc_mutex_unlock(mm->encoder->mutex);
@@ -4246,6 +4248,7 @@ server_egfx_cmd(struct xrdp_mod *mod,
     enc->shmem_ptr = data;
     enc->shmem_bytes = data_bytes;
     /* insert into fifo for encoder thread to process */
+    enc->enq_time_us = xrdp_encoder_now_us();
     tc_mutex_lock(mm->encoder->mutex);
     fifo_add_item(mm->encoder->fifo_to_proc, enc);
     tc_mutex_unlock(mm->encoder->mutex);
