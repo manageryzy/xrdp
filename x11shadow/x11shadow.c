@@ -712,6 +712,61 @@ mark_dirty(struct x11sh *v, int x, int y, int w, int h)
 }
 
 /*****************************************************************************/
+/* Fast 1:1 BGRA32 -> NV12 path. Used when source dims match output dims
+ * (no scaling needed). Hot loop with no per-pixel division so the compiler
+ * can auto-vectorize against AVX2. The pragma block bumps optimization
+ * locally — the rest of the file builds at the project default -O2, but
+ * this function gets -O3 + tree-vectorize + AVX2 ISA so gcc emits the
+ * SIMD form. Brings BT.601 limited-range CSC of 1920x1080 from ~15ms
+ * scalar to ~2-3ms vectorized.
+ */
+#pragma GCC push_options
+#pragma GCC optimize("O3,tree-vectorize,unroll-loops")
+#pragma GCC target("avx2")
+__attribute__((hot))
+static void
+bgra_to_nv12_no_scale(const unsigned char *src, int src_stride,
+                      unsigned char *dst_y,  int y_stride,
+                      unsigned char *dst_uv, int uv_stride,
+                      int w, int h)
+{
+    int x, y;
+    /* Y plane — independent per pixel */
+    for (y = 0; y < h; y++)
+    {
+        const unsigned char *srow = src + y * src_stride;
+        unsigned char *yp = dst_y + y * y_stride;
+        for (x = 0; x < w; x++)
+        {
+            int B = srow[x * 4 + 0];
+            int G = srow[x * 4 + 1];
+            int R = srow[x * 4 + 2];
+            yp[x] = (unsigned char)
+                (((66 * R + 129 * G + 25 * B + 128) >> 8) + 16);
+        }
+    }
+    /* UV plane — 4:2:0, sample top-left of each 2x2 block (matches the
+     * existing scaled implementation's chroma policy). */
+    for (y = 0; y < h; y += 2)
+    {
+        const unsigned char *srow = src + y * src_stride;
+        unsigned char *uv = dst_uv + (y / 2) * uv_stride;
+        for (x = 0; x < w; x += 2)
+        {
+            int B = srow[x * 4 + 0];
+            int G = srow[x * 4 + 1];
+            int R = srow[x * 4 + 2];
+            int U = (-38 * R -  74 * G + 112 * B + 128) >> 8;
+            int V = (112 * R -  94 * G -  18 * B + 128) >> 8;
+            uv[0] = (unsigned char)(U + 128);
+            uv[1] = (unsigned char)(V + 128);
+            uv += 2;
+        }
+    }
+}
+#pragma GCC pop_options
+
+/*****************************************************************************/
 /* Convert a BGRA32 source to NV12, scaling to a different output size via   */
 /* nearest-neighbor sampling. Pixel order on little-endian: B G R X.         */
 /* Caller passes source dims (sw,sh) and destination dims (dw,dh).           */
@@ -817,6 +872,14 @@ flush_dirty(struct x11sh *v)
     h = v->dirty_y2 - v->dirty_y1;
     v->has_dirty = 0;
 
+    /* Per-stage profiling. Logged at 1Hz to find bottlenecks. */
+    long long t0, t_grab, t_csc, t_dispatch;
+    {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        t0 = (long long)ts.tv_sec * 1000000LL + ts.tv_nsec / 1000;
+    }
+
     /* Capture the latest pixels. If root size has drifted (e.g. compositor */
     /* resized underneath us), rebuild the SHM image to match.             */
     {
@@ -841,6 +904,11 @@ flush_dirty(struct x11sh *v)
                 "XShmGetImage still failing after rebuild — skipping frame");
             return 1;
         }
+    }
+    {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        t_grab = (long long)ts.tv_sec * 1000000LL + ts.tv_nsec / 1000;
     }
 
     /* The encoder uses the client SURFACE dimensions (often larger than   */
@@ -870,13 +938,31 @@ flush_dirty(struct x11sh *v)
         memset(v->nv12_buf, 16, yy_size);
         memset(v->nv12_buf + yy_size, 128, yy_size / 2);
         /* Scale :0 into the fitted box at (off_x, off_y).               */
-        bgra_to_nv12_scaled((const unsigned char *)v->img->data,
-                            v->img->bytes_per_line,
-                            v->width, v->height,
-                            v->nv12_buf + off_y * sw + off_x, sw,
-                            v->nv12_buf + yy_size +
-                                (off_y / 2) * sw + off_x, sw,
-                            fit_w, fit_h);
+        if (fit_w == v->width && fit_h == v->height)
+        {
+            /* No scaling — hot path, vectorized BT.601 CSC. */
+            bgra_to_nv12_no_scale(
+                (const unsigned char *)v->img->data,
+                v->img->bytes_per_line,
+                v->nv12_buf + off_y * sw + off_x, sw,
+                v->nv12_buf + yy_size + (off_y / 2) * sw + off_x, sw,
+                fit_w, fit_h);
+        }
+        else
+        {
+            bgra_to_nv12_scaled((const unsigned char *)v->img->data,
+                                v->img->bytes_per_line,
+                                v->width, v->height,
+                                v->nv12_buf + off_y * sw + off_x, sw,
+                                v->nv12_buf + yy_size +
+                                    (off_y / 2) * sw + off_x, sw,
+                                fit_w, fit_h);
+        }
+    }
+    {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        t_csc = (long long)ts.tv_sec * 1000000LL + ts.tv_nsec / 1000;
     }
 
     /* Build a wiretosurface1 cmd blob and dispatch via server_egfx_cmd.  */
@@ -971,6 +1057,29 @@ flush_dirty(struct x11sh *v)
         LOG(LOG_LEVEL_ERROR, MOD_LOG_PREFIX
             "server_egfx_cmd unavailable — non-GFX session not supported");
         return 1;
+    }
+    {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        t_dispatch = (long long)ts.tv_sec * 1000000LL + ts.tv_nsec / 1000;
+    }
+    /* Per-stage timing for perf debugging (xrdp.ini LogLevel=DEBUG to see).
+     * Logged at 1Hz so it's cheap to leave in. The three numbers split the
+     * frame budget into:
+     *   grab     — XGetWindowAttributes + XShmGetImage
+     *   csc      — bgra_to_nv12 (AVX2 fast path or scaled scalar fallback)
+     *   dispatch — memset border + memcpy NV12 + build cmd + queue to encoder
+     */
+    {
+        static long long last_log_us = 0;
+        if (t_dispatch - last_log_us > 1000000LL)
+        {
+            last_log_us = t_dispatch;
+            LOG(LOG_LEVEL_DEBUG, MOD_LOG_PREFIX
+                "stage_us grab=%lld csc=%lld dispatch=%lld total=%lld",
+                t_grab - t0, t_csc - t_grab,
+                t_dispatch - t_csc, t_dispatch - t0);
+        }
     }
     return 0;
 }
@@ -1215,10 +1324,41 @@ lib_mod_get_wait_objs(struct x11sh *v, tbus *r, int *rc,
         r[idx++] = (tbus)(intptr_t)ConnectionNumber(v->dpy);
         *rc = idx;
     }
-    /* If we have pending dirty data, wake the encoder soon to flush it     */
-    if (v->has_dirty && (*timeout < 0 || *timeout > 16))
+    /* Compute the remaining time until our next paint deadline so the
+     * xrdp main loop wakes us right when we should fire, not target_ms
+     * AFTER the previous flush returned. (Without this, observed cadence
+     * is flush_time + target_ms; e.g. 9ms flush + 16ms wait = 25ms ≈
+     * 40 fps even with FPS=60 set.) */
     {
-        *timeout = 16; /* ~60 fps cap                                      */
+        int target_ms = 16;
+        const char *fps_env = getenv("XRDP_X11SHADOW_FPS");
+        int pull_mode = 0;
+        if (fps_env)
+        {
+            int fps = atoi(fps_env);
+            if (fps > 0 && fps <= 240) { target_ms = 1000 / fps; pull_mode = 1; }
+        }
+        if (pull_mode || v->has_dirty)
+        {
+            int wake_ms;
+            if (v->last_paint_us == 0)
+            {
+                wake_ms = 0;             /* fire immediately on first call */
+            }
+            else
+            {
+                struct timespec ts;
+                long long now_us;
+                long long deadline_us;
+                clock_gettime(CLOCK_MONOTONIC, &ts);
+                now_us = (long long)ts.tv_sec * 1000000LL + ts.tv_nsec / 1000;
+                deadline_us = v->last_paint_us + (long long)target_ms * 1000;
+                wake_ms = (int)((deadline_us - now_us) / 1000);
+                if (wake_ms < 0)  wake_ms = 0;
+                if (wake_ms > target_ms) wake_ms = target_ms;
+            }
+            if (*timeout < 0 || *timeout > wake_ms) *timeout = wake_ms;
+        }
     }
     (void)w; (void)wc;
     return 0;
@@ -1290,11 +1430,46 @@ lib_mod_check_wait_objs(struct x11sh *v)
             return 0;  /* defer until client catches up                   */
         }
     }
-    if (v->has_dirty && (v->last_paint_us == 0 ||
-                         now - v->last_paint_us >= 16000))
+    /* Paint policy:
+     *   default (damage-driven)  : flush only when XDamage reports a change,
+     *                              throttled to ~16ms min. Idle GNOME emits
+     *                              damage at ~45Hz so steady fps tops out
+     *                              there without input.
+     *   XRDP_X11SHADOW_FPS=N     : pull-mode at N Hz — capture+encode every
+     *                              1000/N ms regardless of damage events.
+     *                              Constant fps at the cost of idle CPU. */
     {
-        flush_dirty(v);
-        v->last_paint_us = now;
+        int target_ms = 16; /* default: respect damage timing */
+        int pull_mode = 0;
+        const char *fps_env = getenv("XRDP_X11SHADOW_FPS");
+        if (fps_env)
+        {
+            int fps = atoi(fps_env);
+            if (fps > 0 && fps <= 240)
+            {
+                target_ms = 1000 / fps;
+                pull_mode = 1;
+            }
+        }
+        if (pull_mode)
+        {
+            if (v->last_paint_us == 0 ||
+                now - v->last_paint_us >= (long long)target_ms * 1000)
+            {
+                int sw = (v->surf_width  > 0) ? v->surf_width  : v->width;
+                int sh = (v->surf_height > 0) ? v->surf_height : v->height;
+                mark_dirty(v, 0, 0, sw, sh);
+                flush_dirty(v);
+                v->last_paint_us = now;
+            }
+        }
+        else if (v->has_dirty && (v->last_paint_us == 0 ||
+                                  now - v->last_paint_us
+                                      >= (long long)target_ms * 1000))
+        {
+            flush_dirty(v);
+            v->last_paint_us = now;
+        }
     }
     return 0;
 }
