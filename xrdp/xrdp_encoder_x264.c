@@ -171,7 +171,17 @@ xrdp_encoder_x264_encode(void *handle, int session, int left, int top,
             {
                 return 1;
             }
-            xe->yuvdata = g_new(char, width * height * 2);
+            /* Allocate using the 16-aligned dimensions x264 actually
+             * reads, and zero it. The c_rects copy loops below only
+             * touch the active rect, so the padding rows (i_height up
+             * to 16-multiple, e.g. 1080 -> 1088) would otherwise stay
+             * uninitialized heap garbage and x264 would encode that as
+             * visible noise outside the rendered area. */
+            {
+                int yuvdata_bytes = xe->x264_params.i_width *
+                                    xe->x264_params.i_height * 3 / 2;
+                xe->yuvdata = (char *)g_malloc(yuvdata_bytes, 1);
+            }
             if (xe->yuvdata == NULL)
             {
                 x264_encoder_close(xe->x264_enc_han);

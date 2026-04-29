@@ -668,6 +668,14 @@ xrdp_encoder_nvenc_encode(void *handle, int session, int left, int top,
         luma_size = lock_in.pitch * ne->aligned_height;
         uv_plane = y_plane + luma_size;
 
+        /* Padding rows (aligned_height up to 16-multiple beyond the
+         * caller's surface height) are never written by the c_rects
+         * copy loops and would otherwise leak whatever was in the
+         * NVENC input buffer — visible as encoded noise outside the
+         * rendered area. Wipe Y to black, UV to neutral chroma. */
+        g_memset(y_plane, 0,   luma_size);
+        g_memset(uv_plane, 128, lock_in.pitch * (ne->aligned_height / 2));
+
         /* Y plane */
         for (index = 0; index < num_crects; index++)
         {

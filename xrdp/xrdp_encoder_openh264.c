@@ -210,7 +210,11 @@ xrdp_encoder_openh264_encode(void *handle, int session, int left, int top,
                 LOG(LOG_LEVEL_INFO, "xrdp_encoder_openh264_encode: "
                     "InitializeExt rv %d", status);
             }
-            oe->yuvdata = g_new(char, (width + 16) * (height + 16) * 2);
+            /* Zero-init: padding rows (height up to 16-multiple) are
+             * never written by the c_rects copy loop, so without this
+             * x264/openh264 would encode heap garbage as visible noise
+             * outside the rendered area. */
+            oe->yuvdata = (char *)g_malloc((width + 16) * (height + 16) * 2, 1);
             if (oe->yuvdata == NULL)
             {
                 WelsDestroySVCEncoder(oe->openh264_enc_han);
